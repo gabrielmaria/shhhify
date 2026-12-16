@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="apps/web/public/logo-white.png">
+    <source media="(prefers-color-scheme: light)" srcset="apps/web/public/logo.png">
+    <img src="apps/web/public/logo.png" alt="Shhhhify" width="360">
+  </picture>
+</p>
+
 # Shhhhify
 
 A quiet, local-first home for a music library that already lives in Navidrome.
@@ -13,6 +21,20 @@ The application now covers the full loop:
 - **SFTP connection management**: dedicated Ed25519 publisher key in Keychain, pinned SSH host key, connection and staging verification.
 
 Nothing is imported into a second library. Navidrome remains the source of truth.
+
+## Preview
+
+The screenshots below are from the development build running against the offline mock Navidrome server with stand-in cover art.
+
+![Shhhhify home screen](docs/screenshots/home.webp)
+
+| Discover | Albums |
+| --- | --- |
+| ![Discover recommendations](docs/screenshots/discover.webp) | ![Album grid](docs/screenshots/albums.webp) |
+
+| Album | Downloads |
+| --- | --- |
+| ![Album detail](docs/screenshots/album.webp) | ![Downloads and queue](docs/screenshots/downloads.webp) |
 
 ## What works in this build
 
