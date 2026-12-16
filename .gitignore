@@ -1,0 +1,10 @@
+/target/
+**/node_modules/
+**/dist/
+apps/desktop/gen/
+.DS_Store
+*.log
+.env
+.env.*
+.vite/
+.taste-skill/
