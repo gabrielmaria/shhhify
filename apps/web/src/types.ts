@@ -50,10 +50,50 @@ export interface Track {
 
 export interface ArtistDetail extends ArtistSummary {
   albums: AlbumSummary[];
+  topTracks?: Track[];
+  biography?: string;
+  similarArtists?: ArtistSummary[];
+}
+
+export interface ArtistPhotoCandidate {
+  source: string;
+  label: string;
+}
+
+export interface ArtistPhotoOptions {
+  selected: 'automatic' | 'spotify' | 'deezer' | 'wikipedia' | 'custom' | string;
+  customUrl?: string;
+  candidates: ArtistPhotoCandidate[];
+  spotifyConfigured: boolean;
+  onlineEnabled: boolean;
 }
 
 export interface AlbumDetail extends AlbumSummary {
   tracks: Track[];
+  completeness?: AlbumCompleteness;
+}
+
+export interface AlbumCompleteness {
+  status: 'complete' | 'incomplete' | 'unverified' | string;
+  reason: string;
+  canonicalCollectionId?: string | null;
+  catalogAlbum?: DownloadAlbumResult | null;
+  ownedTrackCount: number;
+  expectedTrackCount: number;
+  missingTracks: DownloadTrack[];
+  checkedAt?: string | null;
+}
+
+export interface IntegrityAlbum extends AlbumSummary {
+  completeness: AlbumCompleteness;
+}
+
+export interface LibraryIntegrity {
+  total: number;
+  complete: number;
+  incomplete: number;
+  unverified: number;
+  albums: IntegrityAlbum[];
 }
 
 export interface PlaylistSummary {
@@ -111,6 +151,15 @@ export interface Preferences {
   externalArtistImages: boolean;
 }
 
+export interface SpotifyPhotoSettings {
+  configured: boolean;
+}
+
+export interface PhotoProviderTestResponse {
+  ok: boolean;
+  message?: string;
+}
+
 export interface NavidromeSettings {
   baseUrl?: string | null;
   username?: string | null;
@@ -165,6 +214,13 @@ export interface PlayerSnapshot {
 
 export type PlaybackEventName = 'play' | 'complete' | 'skip';
 
+export interface DiscoverSuggestion extends DownloadAlbumResult {
+  status: 'missing' | 'incomplete' | 'downloading' | string;
+  reason: string;
+  libraryAlbumId?: string | null;
+  missingTrackCount?: number;
+}
+
 export interface DiscoverSection {
   id: string;
   eyebrow: string;
@@ -173,6 +229,7 @@ export interface DiscoverSection {
   albums: AlbumSummary[];
   artists: ArtistSummary[];
   tracks: Track[];
+  suggestions?: DiscoverSuggestion[];
 }
 
 export interface DiscoverResult {
@@ -196,6 +253,7 @@ export interface DownloadAlbumResult {
   artworkUrl: string;
   year?: number;
   trackCount?: number;
+  genre?: string;
 }
 
 export interface DownloadArtistResult {
@@ -242,6 +300,8 @@ export type DownloadStatus =
   | 'verifying'
   | 'waiting_navidrome'
   | 'completed'
+  | 'incomplete'
+  | 'unverified'
   | 'partial'
   | 'failed'
   | 'cancelled'
@@ -254,6 +314,8 @@ export interface DownloadJob {
   year?: number;
   coverUrl: string;
   tracks: DownloadTrack[];
+  collectionId?: string | null;
+  replacesAlbumId?: string | null;
   status: DownloadStatus;
   progress: number;
   step: string;

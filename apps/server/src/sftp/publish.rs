@@ -180,6 +180,7 @@ pub fn publish_album(
     artist: &str,
     album: &str,
     files: &[PublishFile],
+    replace_existing: bool,
 ) -> Result<PublishResult, SftpError> {
     let config = validate_sftp_config(config)?;
     let expected = expected_host_key.ok_or(SftpError::HostKeyNotPinned)?;
@@ -196,7 +197,16 @@ pub fn publish_album(
     let library = config.library_path.trim_end_matches('/');
     let final_artist = format!("{library}/{artist_folder}");
     let final_album = format!("{final_artist}/{album_folder}");
-    if sftp.stat(Path::new(&final_album)).is_ok() {
+    let existing = match sftp.stat(Path::new(&final_album)) {
+        Ok(stat) if stat.is_dir() => true,
+        Ok(_) => {
+            return Err(SftpError::PublishFailed(format!(
+                "{final_album} exists but is not a directory"
+            )));
+        }
+        Err(_) => false,
+    };
+    if existing && !replace_existing {
         return Err(SftpError::AlreadyPublished);
     }
 
@@ -211,12 +221,44 @@ pub fn publish_album(
     }
 
     ensure_dir(&sftp, Path::new(&final_artist))?;
-    sftp.rename(Path::new(&staging_album), Path::new(&final_album), None)
+    if existing {
+        // The old album stays in place until the full replacement is uploaded
+        // and checksum-verified in staging. Then the swap uses only renames,
+        // with a rollback if the second rename fails, so Navidrome never sees
+        // a merged half-old/half-new album.
+        let backup_album = format!("{final_artist}/.{album_folder}.shhhhify-backup-{job}");
+        if sftp.stat(Path::new(&backup_album)).is_ok() {
+            let _ = remove_tree(&sftp, Path::new(&backup_album));
+        }
+        sftp.rename(
+            Path::new(&final_album),
+            Path::new(&backup_album),
+            None,
+        )
         .map_err(|error| {
             SftpError::PublishFailed(format!(
-                "Could not move the verified album into the music library: {error}"
+                "Could not move the existing album aside before replacement: {error}"
             ))
         })?;
+        if let Err(error) =
+            sftp.rename(Path::new(&staging_album), Path::new(&final_album), None)
+        {
+            let _ = sftp.rename(Path::new(&backup_album), Path::new(&final_album), None);
+            return Err(SftpError::PublishFailed(format!(
+                "Could not move the verified replacement into the music library; the existing album was kept: {error}"
+            )));
+        }
+        // The new album is already published. A leftover backup is hidden and
+        // harmless; do not turn a successful replacement into a failed job.
+        let _ = remove_tree(&sftp, Path::new(&backup_album));
+    } else {
+        sftp.rename(Path::new(&staging_album), Path::new(&final_album), None)
+            .map_err(|error| {
+                SftpError::PublishFailed(format!(
+                    "Could not move the verified album into the music library: {error}"
+                ))
+            })?;
+    }
     let _ = sftp.rmdir(Path::new(&staging_root));
 
     Ok(PublishResult {

@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use crate::{error::ApiError, navidrome::models::Track, state::AppState};
+use crate::{error::ApiError, navidrome::models::Track, service::library, state::AppState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,7 +71,18 @@ pub async fn load_state(state: &AppState) -> Result<PlayerState, ApiError> {
     let Some((queue_json, current, position, volume, shuffle, repeat_mode)) = row else {
         return Ok(PlayerState::default());
     };
-    let queue: Vec<Track> = serde_json::from_str(&queue_json).unwrap_or_default();
+    let mut queue: Vec<Track> = serde_json::from_str(&queue_json).unwrap_or_default();
+    if !queue.is_empty() {
+        // Refresh persisted artwork so restored queues also show each track's
+        // album cover. Keep saved data if Navidrome is slow or offline.
+        if let Ok(client) = state.navidrome_client().await {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                library::sync_track_artwork(&client, &mut queue, &[]),
+            )
+            .await;
+        }
+    }
     let index = if queue.is_empty() {
         0
     } else {

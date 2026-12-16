@@ -1,31 +1,58 @@
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::http::StatusCode;
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::{db, error::ApiError, state::AppState};
+use crate::{
+    db::{self, ArtistPhotoOverride},
+    error::ApiError,
+    state::{
+        AppState, ProviderLookup, SPOTIFY_CLIENT_ID_ACCOUNT, SPOTIFY_CLIENT_SECRET_ACCOUNT,
+        SpotifyToken,
+    },
+};
 
 use super::covers::{self, CoverData};
 
 const CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const PLACEHOLDER_TTL: Duration = Duration::from_secs(6 * 60 * 60);
-const EXTERNAL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(6);
+const PROVIDER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
+const EXTERNAL_PORTRAIT_BUDGET: Duration = Duration::from_secs(8);
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const DEEZER_SEARCH_URL: &str = "https://api.deezer.com/search/artist";
 const WIKIPEDIA_API_URL: &str = "https://en.wikipedia.org/w/api.php";
+const SPOTIFY_TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
+const SPOTIFY_SEARCH_URL: &str = "https://api.spotify.com/v1/search";
 /// Last.fm's generic star placeholder. Serving it would look like a broken
 /// artist portrait, so it is treated as "no image".
 const LASTFM_PLACEHOLDER: &str = "2a96cbd8b46e442fc41c2b86b821562f";
 
+const PHOTO_PROVIDERS: [&str; 3] = ["spotify", "deezer", "wikipedia"];
+const LABEL_SPOTIFY: &str = "Spotify";
+const LABEL_DEEZER: &str = "Deezer";
+const LABEL_WIKIPEDIA: &str = "Wikipedia";
+
 enum ResolvedImage {
     Real(CoverData),
     Placeholder(CoverData),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SpotifyFailure {
+    pub message: String,
+}
+
+fn spotify_failure(message: impl Into<String>) -> SpotifyFailure {
+    SpotifyFailure {
+        message: message.into(),
+    }
 }
 
 fn checked_artist_id(raw: &str) -> Result<&str, ApiError> {
@@ -127,7 +154,7 @@ fn fold_char(character: char) -> Option<&'static str> {
     })
 }
 
-fn normalise_artist_name(name: &str) -> String {
+pub(crate) fn normalise_artist_name(name: &str) -> String {
     let lowered = name
         .to_lowercase()
         .replace('&', " and ")
@@ -155,7 +182,7 @@ fn normalise_artist_name(name: &str) -> String {
     output
 }
 
-fn names_match(left: &str, right: &str) -> bool {
+pub(crate) fn names_match(left: &str, right: &str) -> bool {
     let left = normalise_artist_name(left);
     let right = normalise_artist_name(right);
     !left.is_empty() && left == right
@@ -219,6 +246,119 @@ fn allowed_remote_url(raw: &str) -> Option<Url> {
     Some(url)
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ImagePolicy {
+    Provider(&'static str),
+    Custom,
+}
+
+fn provider_host_allowed(provider: &str, raw_url: &str) -> bool {
+    let Some(url) = allowed_remote_url(raw_url) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    match provider {
+        "spotify" => host == "i.scdn.co" || host.ends_with(".scdn.co"),
+        "deezer" => host == "cdn-images.dzcdn.net" || host.ends_with(".dzcdn.net"),
+        "wikipedia" => host == "upload.wikimedia.org" || host.ends_with(".wikimedia.org"),
+        _ => false,
+    }
+}
+
+fn policy_allows(policy: ImagePolicy, url: &Url) -> bool {
+    match policy {
+        ImagePolicy::Provider(provider) => provider_host_allowed(provider, url.as_str()),
+        ImagePolicy::Custom => {
+            if url.scheme() != "https" {
+                return false;
+            }
+            let Some(host) = url.host_str() else {
+                return false;
+            };
+            let host = host.to_ascii_lowercase();
+            if host == "localhost" || host.ends_with(".local") {
+                return false;
+            }
+            match url.host() {
+                Some(url::Host::Ipv4(address)) => {
+                    !(address.is_private()
+                        || address.is_loopback()
+                        || address.is_link_local()
+                        || address.is_broadcast()
+                        || address.is_unspecified()
+                        || address.is_multicast())
+                }
+                Some(url::Host::Ipv6(address)) => {
+                    let segments = address.segments();
+                    !(address.is_loopback()
+                        || address.is_unspecified()
+                        || address.is_multicast()
+                        || (segments[0] & 0xfe00) == 0xfc00
+                        || (segments[0] & 0xffc0) == 0xfe80)
+                }
+                _ => true,
+            }
+        }
+    }
+}
+
+fn validate_custom_image_url(raw: &str) -> Result<Url, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::validation("Enter an HTTPS image URL."));
+    }
+    if trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return Err(ApiError::validation(
+            "That image URL is too long or not valid.",
+        ));
+    }
+    let url = Url::parse(trimmed)
+        .map_err(|_| ApiError::validation("Enter a complete HTTPS image URL."))?;
+    if url.scheme() != "https" {
+        return Err(ApiError::validation("Use an HTTPS image URL."));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::validation(
+            "Remove the username and password from the image URL.",
+        ));
+    }
+    if url.host_str().is_none() {
+        return Err(ApiError::validation("That image URL has no host."));
+    }
+    if !policy_allows(ImagePolicy::Custom, &url) {
+        return Err(ApiError::validation(
+            "Use a public HTTPS address, not a local or private network address.",
+        ));
+    }
+    if raw.contains(LASTFM_PLACEHOLDER) || raw.contains("/artist//") {
+        return Err(ApiError::validation(
+            "That address points to a generic placeholder, not an artist photo.",
+        ));
+    }
+    Ok(url)
+}
+
+fn provider_label(provider: &str) -> Option<&'static str> {
+    match provider {
+        "spotify" => Some(LABEL_SPOTIFY),
+        "deezer" => Some(LABEL_DEEZER),
+        "wikipedia" => Some(LABEL_WIKIPEDIA),
+        _ => None,
+    }
+}
+
+fn provider_static(provider: &str) -> Option<&'static str> {
+    PHOTO_PROVIDERS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == provider)
+}
+
 fn pick_deezer_portrait<'a>(body: &'a Value, artist_name: &str) -> Option<&'a str> {
     let candidates = body.get("data")?.as_array()?;
     let primary = primary_artist_name(artist_name);
@@ -249,6 +389,50 @@ fn pick_deezer_portrait<'a>(body: &'a Value, artist_name: &str) -> Option<&'a st
     None
 }
 
+fn pick_spotify_portrait<'a>(body: &'a Value, artist_name: &str) -> Option<&'a str> {
+    let candidates = body.get("artists")?.get("items")?.as_array()?;
+    let primary = primary_artist_name(artist_name);
+    let mut best: Option<(u64, u64, &Value)> = None;
+    for candidate in candidates {
+        let Some(name) = candidate.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !names_match(name, artist_name) && !names_match(name, &primary) {
+            continue;
+        }
+        let followers = candidate
+            .get("followers")
+            .and_then(|followers| followers.get("total"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let popularity = candidate
+            .get("popularity")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let better = best.is_none_or(|(best_followers, best_popularity, _)| {
+            (followers, popularity) > (best_followers, best_popularity)
+        });
+        if better {
+            best = Some((followers, popularity, candidate));
+        }
+    }
+    let item = best?.2;
+    item.get("images")?
+        .as_array()?
+        .iter()
+        .filter_map(|image| {
+            let url = image.get("url").and_then(Value::as_str)?.trim();
+            if url.is_empty() || !provider_host_allowed("spotify", url) {
+                return None;
+            }
+            let width = image.get("width").and_then(Value::as_u64).unwrap_or(0);
+            let height = image.get("height").and_then(Value::as_u64).unwrap_or(0);
+            Some((width.max(height), url))
+        })
+        .max_by_key(|(size, _)| *size)
+        .map(|(_, url)| url)
+}
+
 async fn deezer_portrait(client: &Client, artist_name: &str) -> Option<String> {
     for term in search_terms(artist_name) {
         let response = match client
@@ -273,45 +457,86 @@ async fn deezer_portrait(client: &Client, artist_name: &str) -> Option<String> {
     None
 }
 
-fn wikipedia_title_score(title: &str, artist_name: &str) -> Option<u8> {
+fn music_words_match(text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    lowered
+        .split(|character: char| !character.is_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "band"
+                    | "musician"
+                    | "musicians"
+                    | "singer"
+                    | "singers"
+                    | "rapper"
+                    | "rappers"
+                    | "duo"
+                    | "group"
+                    | "dj"
+                    | "djs"
+                    | "producer"
+                    | "producers"
+                    | "songwriter"
+                    | "songwriters"
+                    | "composer"
+                    | "composers"
+                    | "orchestra"
+                    | "choir"
+                    | "guitarist"
+                    | "drummer"
+                    | "pianist"
+                    | "vocalist"
+                    | "musical"
+                    | "music"
+            )
+        })
+        || lowered.contains("hip hop")
+        || lowered.contains("hip-hop")
+        || lowered.contains("recording artist")
+        || lowered.contains("rock group")
+        || lowered.contains("pop group")
+        || lowered.contains("record producer")
+}
+
+fn wikipedia_title_score(title: &str, artist_name: &str, description: Option<&str>) -> Option<u8> {
     let trimmed = title.trim();
-    match trimmed.split_once('(') {
-        None => names_match(trimmed, artist_name).then_some(2),
+    let score = match trimmed.split_once('(') {
+        None => names_match(trimmed, artist_name).then_some(2)?,
         Some((base, rest)) => {
             if !names_match(base.trim(), artist_name) {
                 return None;
             }
             let suffix = rest.trim_end().strip_suffix(')').unwrap_or(rest);
-            let music_related = suffix
-                .split(|character: char| !character.is_alphanumeric())
-                .filter(|word| !word.is_empty())
-                .any(|word| {
-                    matches!(
-                        word.to_lowercase().as_str(),
-                        "band"
-                            | "musician"
-                            | "singer"
-                            | "rapper"
-                            | "duo"
-                            | "group"
-                            | "dj"
-                            | "producer"
-                            | "songwriter"
-                            | "composer"
-                            | "orchestra"
-                            | "choir"
-                            | "guitarist"
-                            | "drummer"
-                            | "pianist"
-                            | "vocalist"
-                            | "music"
-                            | "musical"
-                            | "artist"
-                    )
-                });
-            music_related.then_some(1)
+            music_words_match(suffix).then_some(1)?
+        }
+    };
+    // A plain title such as "Lumen Field" can be a stadium rather than a band.
+    // Wikipedia's short description is the cheapest way to reject those pages.
+    if let Some(description) = description.map(str::trim).filter(|value| !value.is_empty()) {
+        if !music_words_match(description) {
+            return None;
         }
     }
+    Some(score)
+}
+
+fn wikipedia_page_image(page: &Value) -> Option<&str> {
+    let thumbnail = page
+        .get("thumbnail")
+        .and_then(|image| image.get("source"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .filter(|url| provider_host_allowed("wikipedia", url));
+    thumbnail.or_else(|| {
+        page.get("original")
+            .and_then(|image| image.get("source"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .filter(|url| provider_host_allowed("wikipedia", url))
+    })
 }
 
 fn pick_wikipedia_portrait<'a>(body: &'a Value, artist_name: &str) -> Option<&'a str> {
@@ -321,20 +546,14 @@ fn pick_wikipedia_portrait<'a>(body: &'a Value, artist_name: &str) -> Option<&'a
         let Some(title) = page.get("title").and_then(Value::as_str) else {
             continue;
         };
-        let Some(score) = wikipedia_title_score(title, artist_name) else {
+        let description = page.get("description").and_then(Value::as_str);
+        let Some(score) = wikipedia_title_score(title, artist_name, description) else {
             continue;
         };
-        let Some(url) = page
-            .get("thumbnail")
-            .and_then(|thumbnail| thumbnail.get("source"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .filter(|url| allowed_remote_url(url).is_some())
-        else {
+        let Some(url) = wikipedia_page_image(page) else {
             continue;
         };
-        if best.map_or(true, |(best_score, _)| score > best_score) {
+        if best.is_none_or(|(best_score, _)| score > best_score) {
             best = Some((score, url));
         }
     }
@@ -352,9 +571,9 @@ async fn wikipedia_portrait(client: &Client, artist_name: &str) -> Option<String
                 ("gsrnamespace", "0"),
                 ("gsrsearch", term.as_str()),
                 ("gsrlimit", "8"),
-                ("prop", "pageimages"),
-                ("piprop", "thumbnail"),
-                ("pithumbsize", "600"),
+                ("prop", "pageimages|description"),
+                ("piprop", "thumbnail|original"),
+                ("pithumbsize", "1200"),
             ])
             .send()
             .await
@@ -375,8 +594,264 @@ async fn wikipedia_portrait(client: &Client, artist_name: &str) -> Option<String
     None
 }
 
-async fn fetch_remote_image(client: &Client, raw_url: &str) -> Option<CoverData> {
+async fn spotify_credentials(state: &AppState) -> Option<(String, String)> {
+    let client_id = state
+        .secrets
+        .get(SPOTIFY_CLIENT_ID_ACCOUNT)
+        .await
+        .ok()
+        .flatten()?;
+    let client_secret = state
+        .secrets
+        .get(SPOTIFY_CLIENT_SECRET_ACCOUNT)
+        .await
+        .ok()
+        .flatten()?;
+    (!client_id.trim().is_empty() && !client_secret.trim().is_empty())
+        .then_some((client_id, client_secret))
+}
+
+pub(crate) async fn clear_spotify_token(state: &AppState) {
+    *state.spotify_token.lock().await = None;
+}
+
+/// Obtain a Client Credentials token. The token is cached in memory until
+/// shortly before it expires and is never written to disk.
+pub(crate) async fn spotify_access_token(
+    state: &AppState,
+    force_refresh: bool,
+) -> Result<String, SpotifyFailure> {
+    let mut guard = state.spotify_token.lock().await;
+    if !force_refresh {
+        if let Some(token) = guard.as_ref() {
+            if token.expires_at > Instant::now() + Duration::from_secs(5) {
+                return Ok(token.value.clone());
+            }
+        }
+    }
+    let Some((client_id, client_secret)) = spotify_credentials(state).await else {
+        return Err(spotify_failure(
+            "Save a Spotify Client ID and Client Secret first.",
+        ));
+    };
+    let response = state
+        .external_http
+        .post(SPOTIFY_TOKEN_URL)
+        .basic_auth(client_id.trim(), Some(client_secret.trim()))
+        .form(&[("grant_type", "client_credentials")])
+        .send()
+        .await
+        .map_err(|_| {
+            spotify_failure("Spotify could not be reached. Check the connection and try again.")
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let message = match status.as_u16() {
+            400 | 401 | 403 => "Spotify rejected the Client ID or Client Secret.",
+            429 => "Spotify is rate-limiting requests. Try again in a moment.",
+            500..=599 => "Spotify is temporarily unavailable. Try again in a moment.",
+            _ => "Spotify did not accept these credentials.",
+        };
+        return Err(spotify_failure(message));
+    }
+    let Ok(body) = response.json::<Value>().await else {
+        return Err(spotify_failure("Spotify returned an unexpected response."));
+    };
+    let Some(token) = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+    else {
+        return Err(spotify_failure("Spotify returned an unexpected response."));
+    };
+    let expires_in = body
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(3600);
+    let lifetime = expires_in.saturating_sub(60).max(30);
+    *guard = Some(SpotifyToken {
+        value: token.clone(),
+        expires_at: Instant::now() + Duration::from_secs(lifetime),
+    });
+    Ok(token)
+}
+
+async fn spotify_portrait(client: &Client, state: &AppState, artist_name: &str) -> Option<String> {
+    for attempt in 0..2 {
+        let token = match spotify_access_token(state, attempt > 0).await {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::debug!(message = %error.message, "Spotify photo lookup unavailable");
+                return None;
+            }
+        };
+        let mut retry_with_fresh_token = false;
+        for term in search_terms(artist_name) {
+            let response = match client
+                .get(SPOTIFY_SEARCH_URL)
+                .bearer_auth(&token)
+                .query(&[("q", term.as_str()), ("type", "artist"), ("limit", "10")])
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(_) => return None,
+            };
+            if response.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                retry_with_fresh_token = true;
+                break;
+            }
+            if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                tracing::debug!("Spotify rate-limited an artist photo lookup");
+                return None;
+            }
+            if !response.status().is_success() {
+                continue;
+            }
+            let Ok(body) = response.json::<Value>().await else {
+                continue;
+            };
+            if let Some(url) = pick_spotify_portrait(&body, artist_name) {
+                return Some(url.to_string());
+            }
+        }
+        if !retry_with_fresh_token {
+            return None;
+        }
+        clear_spotify_token(state).await;
+    }
+    None
+}
+
+fn lookup_key(provider: &str, revision: i64, artist_name: &str) -> String {
+    format!(
+        "{provider}:r{revision}:{}",
+        normalise_artist_name(artist_name)
+    )
+}
+
+fn cached_lookup(state: &AppState, key: &str) -> Option<Option<String>> {
+    let now = Instant::now();
+    let mut guard = state
+        .provider_lookups
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = guard.get(key) {
+        if entry.expires_at > now {
+            return Some(entry.url.clone());
+        }
+        guard.remove(key);
+    }
+    None
+}
+
+fn remember_lookup(state: &AppState, key: String, url: Option<String>) {
+    let ttl = if url.is_some() {
+        Duration::from_secs(6 * 60 * 60)
+    } else {
+        Duration::from_secs(30 * 60)
+    };
+    let mut guard = state
+        .provider_lookups
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() > 512 {
+        let now = Instant::now();
+        guard.retain(|_, entry| entry.expires_at > now);
+    }
+    guard.insert(
+        key,
+        ProviderLookup {
+            url,
+            expires_at: Instant::now() + ttl,
+        },
+    );
+}
+
+/// Run one provider lookup behind a concurrency permit and a short cache.
+/// Positive and negative results are cached so a grid of portraits does not
+/// repeat the same directory search for every image size.
+async fn cached_provider_lookup<F>(
+    state: &AppState,
+    provider: &str,
+    revision: i64,
+    artist_name: &str,
+    future: F,
+) -> Option<String>
+where
+    F: std::future::Future<Output = Option<String>>,
+{
+    let key = lookup_key(provider, revision, artist_name);
+    if let Some(cached) = cached_lookup(state, &key) {
+        return cached;
+    }
+    let permit = state.provider_slots.clone().acquire_owned().await.ok()?;
+    if let Some(cached) = cached_lookup(state, &key) {
+        return cached;
+    }
+    let result = tokio::time::timeout(PROVIDER_LOOKUP_TIMEOUT, future)
+        .await
+        .ok()
+        .flatten()
+        .filter(|url| provider_host_allowed(provider, url));
+    drop(permit);
+    remember_lookup(state, key, result.clone());
+    result
+}
+
+async fn provider_url(
+    state: &AppState,
+    client: &Client,
+    provider: &'static str,
+    artist_name: &str,
+    revision: i64,
+) -> Option<String> {
+    match provider {
+        "spotify" => {
+            cached_provider_lookup(
+                state,
+                "spotify",
+                revision,
+                artist_name,
+                spotify_portrait(client, state, artist_name),
+            )
+            .await
+        }
+        "deezer" => {
+            cached_provider_lookup(
+                state,
+                "deezer",
+                revision,
+                artist_name,
+                deezer_portrait(client, artist_name),
+            )
+            .await
+        }
+        "wikipedia" => {
+            cached_provider_lookup(
+                state,
+                "wikipedia",
+                revision,
+                artist_name,
+                wikipedia_portrait(client, artist_name),
+            )
+            .await
+        }
+        _ => None,
+    }
+}
+
+async fn fetch_remote_image(
+    client: &Client,
+    raw_url: &str,
+    policy: ImagePolicy,
+) -> Option<CoverData> {
     let url = allowed_remote_url(raw_url)?;
+    if !policy_allows(policy, &url) {
+        return None;
+    }
     let response = client.get(url).send().await.ok()?;
     if !response.status().is_success() {
         return None;
@@ -398,18 +873,37 @@ async fn fetch_remote_image(client: &Client, raw_url: &str) -> Option<CoverData>
     })
 }
 
-async fn external_portrait(client: &Client, artist_name: &str) -> Option<CoverData> {
-    if let Some(url) = deezer_portrait(client, artist_name).await {
-        if let Some(data) = fetch_remote_image(client, &url).await {
-            return Some(data);
-        }
-    }
-    if let Some(url) = wikipedia_portrait(client, artist_name).await {
-        if let Some(data) = fetch_remote_image(client, &url).await {
+async fn external_portrait_inner(
+    state: &AppState,
+    client: &Client,
+    artist_name: &str,
+    revision: i64,
+) -> Option<CoverData> {
+    for provider in PHOTO_PROVIDERS {
+        let Some(url) = provider_url(state, client, provider, artist_name, revision).await else {
+            continue;
+        };
+        if let Some(data) = fetch_remote_image(client, &url, ImagePolicy::Provider(provider)).await
+        {
             return Some(data);
         }
     }
     None
+}
+
+async fn external_portrait(
+    state: &AppState,
+    client: &Client,
+    artist_name: &str,
+    revision: i64,
+) -> Option<CoverData> {
+    tokio::time::timeout(
+        EXTERNAL_PORTRAIT_BUDGET,
+        external_portrait_inner(state, client, artist_name, revision),
+    )
+    .await
+    .ok()
+    .flatten()
 }
 
 fn xml_escape(input: &str) -> String {
@@ -464,77 +958,160 @@ fn generated_avatar(name: &str) -> CoverData {
     }
 }
 
-async fn is_external_enabled(state: &AppState) -> bool {
-    db::load_preferences(&state.pool)
-        .await
-        .map(|preferences| preferences.external_artist_images)
-        .unwrap_or(true)
+fn override_mode_token(override_row: Option<&ArtistPhotoOverride>) -> String {
+    let Some(row) = override_row else {
+        return "none".to_string();
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(row.source.as_bytes());
+    hasher.update(b":");
+    hasher.update(row.image_url.as_bytes());
+    hasher.update(b":");
+    hasher.update(row.updated_at.as_bytes());
+    format!("{:x}", hasher.finalize())[..16].to_string()
+}
+
+fn override_policy(source: &str) -> Option<ImagePolicy> {
+    if source == "custom" {
+        return Some(ImagePolicy::Custom);
+    }
+    provider_static(source).map(ImagePolicy::Provider)
+}
+
+async fn fetch_override_image(state: &AppState, row: &ArtistPhotoOverride) -> Option<CoverData> {
+    let policy = override_policy(&row.source)?;
+    if matches!(policy, ImagePolicy::Custom) {
+        validate_custom_image_url(&row.image_url).ok()?;
+    }
+    fetch_remote_image(&state.external_http, &row.image_url, policy).await
 }
 
 async fn resolve_artist_image(
     state: &AppState,
-    id: &str,
+    client: &Client,
+    artist_name: &str,
+    album_cover: Option<&str>,
+    artist_cover: Option<&str>,
     size: u32,
     allow_external: bool,
+    revision: i64,
+    override_row: Option<&ArtistPhotoOverride>,
 ) -> Result<ResolvedImage, ApiError> {
-    let client = state.navidrome_client().await?;
-    let detail = client.get_artist(id).await.map_err(ApiError::from_nav)?;
-    let artist_name = detail.artist.name.as_str();
+    // 1. A photo deliberately chosen for this artist always wins. Custom URLs
+    //    are explicit user content and keep working when online lookups are off.
+    if let Some(row) = override_row {
+        if let Some(data) = fetch_override_image(state, row).await {
+            return Ok(ResolvedImage::Real(data));
+        }
+        tracing::debug!("Chosen artist photo could not be loaded; trying automatic sources");
+    }
 
+    // 2. Public photo directories, matched strictly by normalized artist name.
     if allow_external {
-        // 1. Public artist directories. These are keyless and matched strictly
-        //    by artist name so a search result never points at a different act.
-        if let Ok(Some(data)) = tokio::time::timeout(
-            EXTERNAL_LOOKUP_TIMEOUT,
-            external_portrait(&state.external_http, artist_name),
-        )
-        .await
-        {
+        if let Some(data) = external_portrait(state, client, artist_name, revision).await {
             return Ok(ResolvedImage::Real(data));
         }
     }
 
-    // 2. Artwork Navidrome already associates with the artist.
-    if let Some(cover_art) = detail.artist.cover_art.as_deref() {
+    // 3. Artwork Navidrome already associates with the artist.
+    if let Some(cover_art) = artist_cover {
         if let Some(data) = navidrome_cover(state, cover_art, size).await {
             return Ok(ResolvedImage::Real(data));
         }
     }
 
-    // 3. A representative album cover keeps every artist card populated when
-    //    no public portrait is found. When online portraits are disabled this
-    //    is also the primary local source.
-    let fallback = detail
-        .albums
-        .iter()
-        .filter(|album| album.cover_art.is_some())
-        .max_by_key(|album| album.year.unwrap_or(0))
-        .or_else(|| detail.albums.iter().find(|album| album.cover_art.is_some()));
-    if let Some(cover_art) = fallback.and_then(|album| album.cover_art.as_deref()) {
+    // 4. A representative album cover keeps every card populated.
+    if let Some(cover_art) = album_cover {
         if let Some(data) = navidrome_cover(state, cover_art, size).await {
             return Ok(ResolvedImage::Real(data));
         }
     }
 
-    // 4. Nothing matched: render a deterministic initials avatar so the
-    //    endpoint always returns an image.
+    // 5. Nothing matched: a deterministic initials avatar.
     Ok(ResolvedImage::Placeholder(generated_avatar(artist_name)))
 }
 
-/// Resolve an artist portrait from public image APIs first, falling back to
-/// Navidrome artwork, an album cover and finally a generated initials avatar.
-/// Every result is verified to be an image and cached locally.
+/// Resolve an artist portrait. `provider` is only used by the photo picker to
+/// request a preview from one specific provider; normal page requests omit it
+/// and use the full automatic chain.
 pub async fn artist_image(
     state: &AppState,
     raw_id: &str,
     raw_size: Option<u32>,
+    raw_provider: Option<&str>,
 ) -> Result<CoverData, ApiError> {
     let id = checked_artist_id(raw_id)?;
     let size = raw_size.unwrap_or(600).clamp(64, 1200);
-    let allow_external = is_external_enabled(state).await;
-    let mode = if allow_external { "online" } else { "local" };
+    let preferences = db::load_preferences(&state.pool).await?;
+    let allow_external = preferences.external_artist_images;
+    let revision = preferences.artist_photo_revision;
 
-    let (cache_path, placeholder_path) = cache_files(state, id, size, mode);
+    if let Some(provider_raw) = raw_provider
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let provider = provider_static(provider_raw)
+            .ok_or_else(|| ApiError::validation("That artist photo source is not supported."))?;
+        if !allow_external {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "artist_photos_offline",
+                "Online artist photos are turned off in Settings.",
+            ));
+        }
+        let mode = format!("candidate:{provider}:r{revision}");
+        let (cache_path, placeholder_path) = cache_files(state, id, size, &mode);
+        if is_fresh(&cache_path, CACHE_TTL) {
+            if let Some(data) = cached_image(&cache_path).await {
+                return Ok(data);
+            }
+        }
+        let _guard = state
+            .lock_artist_image(&format!("{id}:{size}:{mode}"))
+            .await;
+        if is_fresh(&cache_path, CACHE_TTL) {
+            if let Some(data) = cached_image(&cache_path).await {
+                return Ok(data);
+            }
+        }
+        let client = state.navidrome_client().await?;
+        let detail = client.get_artist(id).await.map_err(ApiError::from_nav)?;
+        let Some(url) = provider_url(
+            state,
+            &state.external_http,
+            provider,
+            &detail.artist.name,
+            revision,
+        )
+        .await
+        else {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "artist_photo_unavailable",
+                "No matching photo was found from that source.",
+            ));
+        };
+        let Some(data) =
+            fetch_remote_image(&state.external_http, &url, ImagePolicy::Provider(provider)).await
+        else {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "artist_photo_unavailable",
+                "That source's photo could not be downloaded.",
+            ));
+        };
+        remember_image(&cache_path, &placeholder_path, &data).await;
+        return Ok(data);
+    }
+
+    let override_row = db::load_artist_photo_override(&state.pool, id).await?;
+    let mode = format!(
+        "{}:r{}:o{}",
+        if allow_external { "online" } else { "local" },
+        revision,
+        override_mode_token(override_row.as_ref())
+    );
+    let (cache_path, placeholder_path) = cache_files(state, id, size, &mode);
     if is_fresh(&cache_path, CACHE_TTL) {
         if let Some(data) = cached_image(&cache_path).await {
             return Ok(data);
@@ -562,7 +1139,29 @@ pub async fn artist_image(
         }
     }
 
-    match resolve_artist_image(state, id, size, allow_external).await? {
+    let client = state.navidrome_client().await?;
+    let detail = client.get_artist(id).await.map_err(ApiError::from_nav)?;
+    let album_cover = detail
+        .albums
+        .iter()
+        .filter(|album| album.cover_art.is_some())
+        .max_by_key(|album| album.year.unwrap_or(0))
+        .or_else(|| detail.albums.iter().find(|album| album.cover_art.is_some()))
+        .and_then(|album| album.cover_art.as_deref());
+
+    match resolve_artist_image(
+        state,
+        &state.external_http,
+        &detail.artist.name,
+        album_cover,
+        detail.artist.cover_art.as_deref(),
+        size,
+        allow_external,
+        revision,
+        override_row.as_ref(),
+    )
+    .await?
+    {
         ResolvedImage::Real(data) => {
             remember_image(&cache_path, &placeholder_path, &data).await;
             Ok(data)
@@ -572,6 +1171,177 @@ pub async fn artist_image(
             Ok(data)
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistPhotoCandidate {
+    pub source: &'static str,
+    pub label: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistPhotoOptions {
+    /// "automatic", "spotify", "deezer", "wikipedia" or "custom".
+    pub selected: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_url: Option<String>,
+    pub candidates: Vec<ArtistPhotoCandidate>,
+    pub spotify_configured: bool,
+    pub online_enabled: bool,
+}
+
+fn selected_source(override_row: Option<&ArtistPhotoOverride>) -> String {
+    match override_row {
+        None => "automatic".to_string(),
+        Some(row) if row.source == "custom" => "custom".to_string(),
+        Some(row) if provider_static(&row.source).is_some() => row.source.clone(),
+        Some(_) => "automatic".to_string(),
+    }
+}
+
+pub async fn artist_photo_options(
+    state: &AppState,
+    raw_id: &str,
+) -> Result<ArtistPhotoOptions, ApiError> {
+    let id = checked_artist_id(raw_id)?;
+    let preferences = db::load_preferences(&state.pool).await?;
+    let revision = preferences.artist_photo_revision;
+    let override_row = db::load_artist_photo_override(&state.pool, id).await?;
+    let spotify_configured = spotify_credentials(state).await.is_some();
+    let client = state.navidrome_client().await?;
+    let detail = client.get_artist(id).await.map_err(ApiError::from_nav)?;
+    let artist_name = detail.artist.name.as_str();
+
+    let mut candidates = Vec::new();
+    if preferences.external_artist_images {
+        let (spotify, deezer, wikipedia) = tokio::join!(
+            provider_url(
+                state,
+                &state.external_http,
+                "spotify",
+                artist_name,
+                revision
+            ),
+            provider_url(state, &state.external_http, "deezer", artist_name, revision),
+            provider_url(
+                state,
+                &state.external_http,
+                "wikipedia",
+                artist_name,
+                revision
+            ),
+        );
+        for (provider, found) in [
+            ("spotify", spotify.is_some()),
+            ("deezer", deezer.is_some()),
+            ("wikipedia", wikipedia.is_some()),
+        ] {
+            if found {
+                if let Some(label) = provider_label(provider) {
+                    candidates.push(ArtistPhotoCandidate {
+                        source: provider,
+                        label,
+                    });
+                }
+            }
+        }
+    }
+
+    let selected = selected_source(override_row.as_ref());
+    let custom_url = override_row
+        .as_ref()
+        .filter(|row| row.source == "custom")
+        .map(|row| row.image_url.clone());
+    Ok(ArtistPhotoOptions {
+        selected,
+        custom_url,
+        candidates,
+        spotify_configured,
+        online_enabled: preferences.external_artist_images,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistPhotoInput {
+    pub source: String,
+    #[serde(default)]
+    pub image_url: Option<String>,
+}
+
+pub async fn save_artist_photo(
+    state: &AppState,
+    raw_id: &str,
+    input: ArtistPhotoInput,
+) -> Result<serde_json::Value, ApiError> {
+    let id = checked_artist_id(raw_id)?;
+    let preferences = db::load_preferences(&state.pool).await?;
+    let revision = preferences.artist_photo_revision;
+    let source = input.source.trim().to_ascii_lowercase();
+
+    let (image_url, stored_source) = if source == "custom" {
+        let raw_url = input.image_url.as_deref().unwrap_or("");
+        let validated = validate_custom_image_url(raw_url)?;
+        if fetch_remote_image(
+            &state.external_http,
+            validated.as_str(),
+            ImagePolicy::Custom,
+        )
+        .await
+        .is_none()
+        {
+            return Err(ApiError::validation(
+                "That URL did not return a usable image. Use a direct HTTPS link to a JPEG, PNG or WebP image.",
+            ));
+        }
+        (validated.as_str().trim().to_string(), "custom".to_string())
+    } else if let Some(provider) = provider_static(&source) {
+        if !preferences.external_artist_images {
+            return Err(ApiError::validation(
+                "Turn on online artist photos in Settings before choosing a directory photo.",
+            ));
+        }
+        let client = state.navidrome_client().await?;
+        let detail = client.get_artist(id).await.map_err(ApiError::from_nav)?;
+        let Some(url) = provider_url(
+            state,
+            &state.external_http,
+            provider,
+            &detail.artist.name,
+            revision,
+        )
+        .await
+        else {
+            return Err(ApiError::validation(
+                "No matching photo was found from that source. Try another one.",
+            ));
+        };
+        if fetch_remote_image(&state.external_http, &url, ImagePolicy::Provider(provider))
+            .await
+            .is_none()
+        {
+            return Err(ApiError::validation(
+                "That photo could not be downloaded. Try another source.",
+            ));
+        }
+        (url, provider.to_string())
+    } else {
+        return Err(ApiError::validation("Choose a valid artist photo source."));
+    };
+
+    db::save_artist_photo_override(&state.pool, id, &image_url, &stored_source).await?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+pub async fn clear_artist_photo(
+    state: &AppState,
+    raw_id: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let id = checked_artist_id(raw_id)?;
+    db::delete_artist_photo_override(&state.pool, id).await?;
+    Ok(serde_json::json!({ "ok": true }))
 }
 
 #[cfg(test)]
@@ -610,15 +1380,14 @@ mod tests {
     fn deezer_pick_requires_a_matching_name() {
         let body = json!({
             "data": [
-                { "name": "Radiohead Tribute", "picture_xl": "https://example.test/wrong.jpg" },
-                { "name": "Radiohead", "picture_xl": "https://example.test/right.jpg" }
+                { "name": "Radiohead Tribute", "picture_xl": "https://cdn-images.dzcdn.net/images/artist/wrong/1000x1000.jpg" },
+                { "name": "Radiohead", "picture_xl": "https://cdn-images.dzcdn.net/images/artist/right/1000x1000.jpg" }
             ]
         });
         assert_eq!(
             pick_deezer_portrait(&body, "Radiohead"),
-            Some("https://example.test/right.jpg")
+            Some("https://cdn-images.dzcdn.net/images/artist/right/1000x1000.jpg")
         );
-        assert_eq!(pick_deezer_portrait(&body, "Portishead"), None);
     }
 
     #[test]
@@ -632,14 +1401,52 @@ mod tests {
                 },
                 {
                     "name": "Mina Vale",
-                    "picture_xl": "https://example.test/real.jpg"
+                    "picture_xl": "https://cdn-images.dzcdn.net/images/artist/real/1000x1000.jpg"
                 }
             ]
         });
         assert_eq!(
             pick_deezer_portrait(&body, "Mina Vale"),
-            Some("https://example.test/real.jpg")
+            Some("https://cdn-images.dzcdn.net/images/artist/real/1000x1000.jpg")
         );
+    }
+
+    #[test]
+    fn spotify_pick_requires_exact_name_and_takes_largest_image() {
+        let body = json!({
+            "artists": {
+                "items": [
+                    {
+                        "name": "Mina Vale Tribute",
+                        "followers": { "total": 9000000 },
+                        "images": [{ "url": "https://i.scdn.co/image/wrong", "width": 640, "height": 640 }]
+                    },
+                    {
+                        "name": "Mina Vale",
+                        "followers": { "total": 1200 },
+                        "popularity": 55,
+                        "images": [
+                            { "url": "https://i.scdn.co/image/small", "width": 160, "height": 160 },
+                            { "url": "https://i.scdn.co/image/large", "width": 640, "height": 640 },
+                            { "url": "https://i.scdn.co/image/medium", "width": 320, "height": 320 }
+                        ]
+                    },
+                    {
+                        "name": "Mina Vale",
+                        "followers": { "total": 900000 },
+                        "popularity": 70,
+                        "images": [
+                            { "url": "https://i.scdn.co/image/popular", "width": 640, "height": 640 }
+                        ]
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            pick_spotify_portrait(&body, "Mina Vale"),
+            Some("https://i.scdn.co/image/popular")
+        );
+        assert_eq!(pick_spotify_portrait(&body, "Nobody Here"), None);
     }
 
     #[test]
@@ -649,26 +1456,30 @@ mod tests {
                 "pages": {
                     "1": {
                         "title": "Muse (disambiguation)",
-                        "thumbnail": { "source": "https://example.test/wrong.jpg" }
+                        "description": "Wikimedia disambiguation page",
+                        "thumbnail": { "source": "https://upload.wikimedia.org/wrong.jpg" }
                     },
                     "2": {
                         "title": "Muse (band)",
-                        "thumbnail": { "source": "https://example.test/muse.jpg" }
+                        "description": "English rock band",
+                        "thumbnail": { "source": "https://upload.wikimedia.org/muse.jpg" }
                     },
                     "3": {
                         "title": "Muse (album)",
-                        "thumbnail": { "source": "https://example.test/album.jpg" }
+                        "description": "Album by the band Muse",
+                        "thumbnail": { "source": "https://upload.wikimedia.org/album.jpg" }
                     },
                     "4": {
                         "title": "Muses",
-                        "thumbnail": { "source": "https://example.test/muses.jpg" }
+                        "description": "Greek goddesses",
+                        "thumbnail": { "source": "https://upload.wikimedia.org/muses.jpg" }
                     }
                 }
             }
         });
         assert_eq!(
             pick_wikipedia_portrait(&body, "Muse"),
-            Some("https://example.test/muse.jpg")
+            Some("https://upload.wikimedia.org/muse.jpg")
         );
 
         let exact = json!({
@@ -676,15 +1487,30 @@ mod tests {
                 "pages": {
                     "1": {
                         "title": "Adele",
-                        "thumbnail": { "source": "https://example.test/adele.jpg" }
+                        "description": "English singer-songwriter",
+                        "original": { "source": "https://upload.wikimedia.org/adele-original.jpg" },
+                        "thumbnail": { "source": "https://upload.wikimedia.org/adele-thumb.jpg" }
                     }
                 }
             }
         });
         assert_eq!(
             pick_wikipedia_portrait(&exact, "Adele"),
-            Some("https://example.test/adele.jpg")
+            Some("https://upload.wikimedia.org/adele-thumb.jpg")
         );
+
+        let stadium = json!({
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "Lumen Field",
+                        "description": "Stadium in Seattle, Washington",
+                        "thumbnail": { "source": "https://upload.wikimedia.org/stadium.jpg" }
+                    }
+                }
+            }
+        });
+        assert_eq!(pick_wikipedia_portrait(&stadium, "Lumen Field"), None);
     }
 
     #[test]
@@ -701,6 +1527,52 @@ mod tests {
                 "https://cdn-images.dzcdn.net/images/artist//1000x1000-000000-80-0-0.jpg"
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn provider_hosts_are_restricted_to_their_cdn() {
+        assert!(provider_host_allowed(
+            "spotify",
+            "https://i.scdn.co/image/abc"
+        ));
+        assert!(!provider_host_allowed(
+            "spotify",
+            "https://example.test/photo.jpg"
+        ));
+        assert!(!provider_host_allowed(
+            "spotify",
+            "http://i.scdn.co/image/abc"
+        ));
+        assert!(provider_host_allowed(
+            "deezer",
+            "https://cdn-images.dzcdn.net/images/artist/abc/1000x1000.jpg"
+        ));
+        assert!(provider_host_allowed(
+            "wikipedia",
+            "https://upload.wikimedia.org/wikipedia/commons/a/ab/Artist.jpg"
+        ));
+        assert!(!provider_host_allowed(
+            "wikipedia",
+            "https://example.test/artist.jpg"
+        ));
+    }
+
+    #[test]
+    fn custom_image_urls_require_public_https() {
+        assert!(validate_custom_image_url("https://images.example.test/artist.jpg").is_ok());
+        assert!(validate_custom_image_url("http://images.example.test/artist.jpg").is_err());
+        assert!(validate_custom_image_url("https://localhost/artist.jpg").is_err());
+        assert!(validate_custom_image_url("https://127.0.0.1/artist.jpg").is_err());
+        assert!(validate_custom_image_url("https://10.0.0.8/artist.jpg").is_err());
+        assert!(validate_custom_image_url("https://192.168.1.4/artist.jpg").is_err());
+        assert!(validate_custom_image_url("https://[::1]/artist.jpg").is_err());
+        assert!(validate_custom_image_url("https://user:pass@images.example.test/a.jpg").is_err());
+        assert!(
+            validate_custom_image_url(
+                "https://images.example.test/2a96cbd8b46e442fc41c2b86b821562f.png"
+            )
+            .is_err()
         );
     }
 

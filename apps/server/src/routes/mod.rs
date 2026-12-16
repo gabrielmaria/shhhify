@@ -31,6 +31,16 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/settings/navidrome/test", post(settings::test_settings))
         .route(
+            "/settings/artist-photos/spotify",
+            get(settings::get_spotify_photo_settings)
+                .put(settings::save_spotify_photo_settings)
+                .delete(settings::delete_spotify_photo_settings),
+        )
+        .route(
+            "/settings/artist-photos/spotify/test",
+            post(settings::test_spotify_photo_settings),
+        )
+        .route(
             "/settings/preferences",
             get(settings::get_preferences).put(settings::save_preferences),
         )
@@ -54,6 +64,14 @@ pub fn router(state: AppState) -> Router {
         .route("/library/overview", get(library::overview))
         .route("/library/artists", get(library::artists))
         .route("/library/artists/{id}/image", get(library::artist_image))
+        .route(
+            "/library/artists/{id}/photo-options",
+            get(library::artist_photo_options),
+        )
+        .route(
+            "/library/artists/{id}/photo",
+            axum::routing::put(library::save_artist_photo).delete(library::clear_artist_photo),
+        )
         .route("/library/artists/{id}", get(library::artist))
         .route("/library/albums", get(library::albums))
         .route("/library/albums/{id}", get(library::album))
@@ -72,6 +90,7 @@ pub fn router(state: AppState) -> Router {
         .route("/downloads/albums/{id}", get(downloads::album_detail))
         .route("/downloads/album", post(downloads::enqueue_album))
         .route("/downloads/jobs", get(downloads::jobs))
+        .route("/downloads/integrity", get(downloads::integrity))
         .route("/downloads/jobs/{id}/retry", post(downloads::retry))
         .route("/downloads/jobs/{id}/cancel", post(downloads::cancel))
         .route("/downloads/jobs/{id}/remove", post(downloads::remove))

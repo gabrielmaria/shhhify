@@ -1,24 +1,30 @@
 import { useEffect, useState } from 'preact/hooks';
-import { ArrowDownUp, ArrowUpRight } from 'lucide-preact';
-import { apiGet } from '../api';
+import {
+  ArrowDownUp,
+  ArrowUpRight,
+  CheckCircle2,
+  CircleAlert,
+  Download,
+  Loader2,
+  ShieldCheck,
+} from 'lucide-preact';
+import { apiGet, apiSend, errorMessage } from '../api';
 import {
   AlbumGrid,
   AlbumGridSkeleton,
   ArtistGrid,
-  ArtistPortrait,
   Artwork,
   BackLink,
   DetailLoading,
   ErrorState,
   PageIntro,
   PlayCollectionButton,
-  SectionHeading,
   TrackList,
 } from '../components';
 import { formatRuntime, formatTrackCount, pluralize } from '../format';
 import { usePageTitle, useResource } from '../hooks';
 import { Link, navigate } from '../router';
-import type { AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary } from '../types';
+import type { AlbumDetail, AlbumSummary, ArtistSummary, DownloadJob } from '../types';
 
 export function ArtistsPage() {
   usePageTitle('Artists');
@@ -55,52 +61,6 @@ export function ArtistsPage() {
       ) : resource.data ? (
         <ArtistGrid artists={resource.data} />
       ) : null}
-    </div>
-  );
-}
-
-export function ArtistPage({ id }: { id: string }) {
-  const resource = useResource(`artist:${id}`, (signal) =>
-    apiGet<ArtistDetail>(`/api/library/artists/${encodeURIComponent(id)}`, signal),
-  );
-  usePageTitle(resource.data?.name ?? 'Artist');
-
-  return (
-    <div class="page">
-      <BackLink href="/artists">All artists</BackLink>
-      {resource.status === 'error' && resource.error ? (
-        <ErrorState error={resource.error} onRetry={resource.reload} />
-      ) : resource.status !== 'success' || !resource.data ? (
-        <DetailLoading label="Loading artist" />
-      ) : (
-        <>
-          <header class="artist-header">
-            <ArtistPortrait
-              artist={resource.data}
-              requestSize={720}
-              className="artist-header__portrait"
-              priority
-              alt={`${resource.data.name} portrait`}
-            />
-            <div class="artist-header__copy">
-              <p class="eyebrow">Artist</p>
-              <h1>{resource.data.name}</h1>
-              <p class="detail-meta">
-                {pluralize(resource.data.albums.length, 'album')} in your library
-              </p>
-            </div>
-          </header>
-
-          <section class="detail-section">
-            <SectionHeading eyebrow="Discography" title="Albums" />
-            {resource.data.albums.length > 0 ? (
-              <AlbumGrid albums={resource.data.albums} priorityCount={4} />
-            ) : (
-              <p class="muted-copy">Navidrome has no albums listed for this artist.</p>
-            )}
-          </section>
-        </>
-      )}
     </div>
   );
 }
@@ -189,6 +149,32 @@ export function AlbumPage({ id }: { id: string }) {
     apiGet<AlbumDetail>(`/api/library/albums/${encodeURIComponent(id)}`, signal),
   );
   usePageTitle(resource.data?.name ?? 'Album');
+  const [fixing, setFixing] = useState(false);
+  const [queuedJobId, setQueuedJobId] = useState<string | null>(null);
+  const [fixError, setFixError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFixing(false);
+    setQueuedJobId(null);
+    setFixError(null);
+  }, [id]);
+
+  async function replaceAlbum() {
+    const catalog = resource.data?.completeness?.catalogAlbum;
+    if (!catalog || fixing) return;
+    setFixing(true);
+    setFixError(null);
+    try {
+      const job = await apiSend<DownloadJob>('POST', '/api/downloads/album', catalog);
+      setQueuedJobId(job.id);
+    } catch (error) {
+      setFixError(errorMessage(error));
+    } finally {
+      setFixing(false);
+    }
+  }
+
+  const completeness = resource.data?.completeness;
 
   return (
     <div class="page">
@@ -231,11 +217,84 @@ export function AlbumPage({ id }: { id: string }) {
               <div class="collection-actions">
                 <PlayCollectionButton tracks={resource.data.tracks} label="Play album" />
               </div>
+              {completeness ? (
+                <div class={`album-completeness album-completeness--${completeness.status}`}>
+                  <p class="album-completeness__line">
+                    {completeness.status === 'complete' ? (
+                      <CheckCircle2 size={16} aria-hidden="true" />
+                    ) : completeness.status === 'incomplete' ? (
+                      <CircleAlert size={16} aria-hidden="true" />
+                    ) : (
+                      <ShieldCheck size={16} aria-hidden="true" />
+                    )}
+                    <span>
+                      <strong>
+                        {completeness.status === 'complete'
+                          ? 'Complete album'
+                          : completeness.status === 'incomplete'
+                            ? 'Incomplete album'
+                            : 'Not verified'}
+                      </strong>
+                      {completeness.status === 'complete'
+                        ? ` · all ${completeness.expectedTrackCount} catalogue tracks present`
+                        : ` · ${completeness.reason}`}
+                    </span>
+                  </p>
+                  {completeness.status === 'incomplete' && completeness.catalogAlbum ? (
+                    <div class="album-completeness__action">
+                      <button
+                        type="button"
+                        class="btn btn--primary btn--small"
+                        disabled={fixing || Boolean(queuedJobId)}
+                        onClick={() => void replaceAlbum()}
+                      >
+                        {fixing || queuedJobId ? (
+                          <Loader2 class="spin" size={15} aria-hidden="true" />
+                        ) : (
+                          <Download size={15} strokeWidth={1.9} aria-hidden="true" />
+                        )}
+                        {queuedJobId
+                          ? 'Replacement queued'
+                          : fixing
+                            ? 'Adding…'
+                            : 'Replace with complete album'}
+                      </button>
+                      {queuedJobId ? <Link href="/downloads">Follow the download</Link> : null}
+                    </div>
+                  ) : null}
+                  {fixError ? (
+                    <p class="album-completeness__error" role="alert">
+                      {fixError}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
               {resource.data.playCount ? (
                 <p class="album-header__stat">{pluralize(resource.data.playCount, 'play')} recorded in Navidrome</p>
               ) : null}
             </div>
           </header>
+
+          {completeness?.status === 'incomplete' && completeness.missingTracks.length > 0 ? (
+            <section class="detail-section album-missing" aria-label="Tracks missing from this album">
+              <h2>Missing from this album</h2>
+              <p>
+                These catalogue tracks are not in Navidrome. Completing the album downloads and verifies the whole
+                release, then replaces this copy atomically.
+              </p>
+              <ol>
+                {completeness.missingTracks.map((track) => (
+                  <li key={`${track.discNumber}-${track.trackNumber}-${track.title}`}>
+                    <span>
+                      {track.discNumber > 1 ? `Disc ${track.discNumber} · ` : ''}
+                      {String(track.trackNumber).padStart(2, '0')}
+                    </span>
+                    {track.title}
+                  </li>
+                ))}
+              </ol>
+            </section>
+          ) : null}
 
           <section class="detail-section">
             <TrackList

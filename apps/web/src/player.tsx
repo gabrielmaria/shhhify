@@ -16,7 +16,10 @@ interface PlayerValue {
   repeat: RepeatMode;
   audioError: string | null;
   queueOpen: boolean;
+  queueNotice: { id: number; track: Track } | null;
   playTracks: (tracks: Track[], startIndex?: number) => void;
+  addToQueue: (track: Track) => void;
+  dismissQueueNotice: () => void;
   togglePlay: () => void;
   playIndex: (index: number) => void;
   next: () => void;
@@ -47,6 +50,8 @@ export function PlayerProvider({ children }: { children: ComponentChildren }) {
   const [repeat, setRepeat] = useState<RepeatMode>('off');
   const [audioError, setAudioError] = useState<string | null>(null);
   const [queueOpen, setQueueOpen] = useState(false);
+  const [queueNotice, setQueueNotice] = useState<{ id: number; track: Track } | null>(null);
+  const noticeIdRef = useRef(0);
 
   const currentTrack = queue[index] ?? null;
 
@@ -174,6 +179,33 @@ export function PlayerProvider({ children }: { children: ComponentChildren }) {
     },
     [persist],
   );
+
+  const addToQueue = useCallback(
+    (track: Track) => {
+      const state = stateRef.current;
+      const startingFresh = state.queue.length === 0;
+      const nextQueue = [...state.queue, track];
+      const nextIndex = startingFresh ? 0 : state.index;
+      stateRef.current = { ...state, queue: nextQueue, index: nextIndex };
+      noticeIdRef.current += 1;
+      setQueueNotice({ id: noticeIdRef.current, track });
+      if (startingFresh) {
+        initialPositionRef.current = 0;
+        shouldAutoplayRef.current = true;
+        setQueue(nextQueue);
+        setIndex(0);
+        persist({ queue: nextQueue, index: 0, position: 0 });
+      } else {
+        setQueue(nextQueue);
+        persist({ queue: nextQueue });
+      }
+    },
+    [persist],
+  );
+
+  const dismissQueueNotice = useCallback(() => {
+    setQueueNotice(null);
+  }, []);
 
   const togglePlay = useCallback(() => {
     const audio = audioRef.current;
@@ -343,7 +375,10 @@ export function PlayerProvider({ children }: { children: ComponentChildren }) {
       repeat,
       audioError,
       queueOpen,
+      queueNotice,
       playTracks,
+      addToQueue,
+      dismissQueueNotice,
       togglePlay,
       playIndex,
       next,
@@ -366,7 +401,10 @@ export function PlayerProvider({ children }: { children: ComponentChildren }) {
       repeat,
       audioError,
       queueOpen,
+      queueNotice,
       playTracks,
+      addToQueue,
+      dismissQueueNotice,
       togglePlay,
       playIndex,
       next,

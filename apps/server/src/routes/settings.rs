@@ -3,6 +3,7 @@ use axum::{Json, extract::State};
 use crate::{
     error::ApiError,
     service::{
+        artist_photos::{self, PhotoProviderTestResponse, SpotifyPhotoInput, SpotifyPhotoSettings},
         preferences::{self, Preferences},
         settings::{self, ConnectionInput, ConnectionStatus, SettingsResponse, TestResponse},
     },
@@ -50,4 +51,29 @@ pub async fn save_preferences(
     Json(input): Json<Preferences>,
 ) -> Result<Json<Preferences>, ApiError> {
     preferences::save_preferences(&state, input).await
+}
+
+pub async fn get_spotify_photo_settings(
+    State(state): State<AppState>,
+) -> Result<Json<SpotifyPhotoSettings>, ApiError> {
+    artist_photos::get_spotify_settings(&state).await
+}
+
+pub async fn save_spotify_photo_settings(
+    State(state): State<AppState>,
+    Json(input): Json<SpotifyPhotoInput>,
+) -> Result<Json<SpotifyPhotoSettings>, ApiError> {
+    artist_photos::save_spotify_settings(&state, input).await
+}
+
+pub async fn delete_spotify_photo_settings(
+    State(state): State<AppState>,
+) -> Result<Json<SpotifyPhotoSettings>, ApiError> {
+    artist_photos::delete_spotify_settings(&state).await
+}
+
+pub async fn test_spotify_photo_settings(
+    State(state): State<AppState>,
+) -> Result<Json<PhotoProviderTestResponse>, ApiError> {
+    artist_photos::test_spotify_settings(&state).await
 }

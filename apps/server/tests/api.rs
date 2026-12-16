@@ -17,7 +17,8 @@ use shhhhify_server::{
     routes,
     secrets::{MemorySecretStore, SecretStore},
     state::{
-        AppState, NAVIDROME_SECRET_ACCOUNT, SFTP_PRIVATE_KEY_ACCOUNT, YOUTUBE_COOKIES_ACCOUNT,
+        AppState, NAVIDROME_SECRET_ACCOUNT, SFTP_PRIVATE_KEY_ACCOUNT, SPOTIFY_CLIENT_ID_ACCOUNT,
+        SPOTIFY_CLIENT_SECRET_ACCOUNT, YOUTUBE_COOKIES_ACCOUNT,
     },
 };
 use tempfile::TempDir;
@@ -48,13 +49,13 @@ fn tracks() -> Value {
     json!([
         {
             "id": "tr-1", "title": "Paper Lanterns", "artist": "Mina Vale", "artistId": "ar-1",
-            "album": "Quiet Architecture", "albumId": "al-1", "coverArt": "al-1", "duration": 201,
+            "album": "Quiet Architecture", "albumId": "al-1", "coverArt": "tr-1-cover", "duration": 201,
             "track": 1, "discNumber": 1, "year": 2025, "genre": "Dream Pop", "bitRate": 320,
             "suffix": "mp3", "contentType": "audio/mpeg", "playCount": 5, "path": "/private/secret/path.mp3"
         },
         {
             "id": "tr-2", "title": "Low Tide", "artist": "Mina Vale", "artistId": "ar-1",
-            "album": "Quiet Architecture", "albumId": "al-1", "coverArt": "al-1", "duration": 220,
+            "album": "Quiet Architecture", "albumId": "al-1", "coverArt": "tr-2-cover", "duration": 220,
             "track": 2, "discNumber": 1, "year": 2025, "genre": "Dream Pop", "bitRate": 320,
             "suffix": "mp3", "contentType": "audio/mpeg", "playCount": 4
         }
@@ -112,6 +113,26 @@ async fn mock_navidrome(
                 "status": "ok", "version": "1.16.1",
                 "artist": {
                     "id": "ar-1", "name": "Mina Vale", "albumCount": 1, "album": [album()]
+                }
+            }
+        }))
+        .into_response(),
+        "getTopSongs" => axum::Json(json!({
+            "subsonic-response": {
+                "status": "ok", "version": "1.16.1",
+                "topSongs": { "song": tracks() }
+            }
+        }))
+        .into_response(),
+        "getArtistInfo2" => axum::Json(json!({
+            "subsonic-response": {
+                "status": "ok", "version": "1.16.1",
+                "artistInfo2": {
+                    "biography": "<p>Mina Vale makes <b>quiet</b> pop &amp; dreamy songs.</p>",
+                    "similarArtist": [
+                        { "id": "ar-1", "name": "Mina Vale" },
+                        { "id": "ar-9", "name": "Not In Library" }
+                    ]
                 }
             }
         }))
@@ -374,6 +395,14 @@ async fn settings_keep_secrets_out_of_responses_and_enable_browsing() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["name"], json!("Mina Vale"));
     assert_eq!(body["albums"][0]["id"], json!("al-1"));
+    assert_eq!(body["topTracks"].as_array().unwrap().len(), 2);
+    assert_eq!(body["topTracks"][0]["title"], json!("Paper Lanterns"));
+    assert_eq!(
+        body["biography"],
+        json!("Mina Vale makes quiet pop & dreamy songs.")
+    );
+    // Similar artists are only exposed when they exist in this library.
+    assert!(body.get("similarArtists").is_none());
 
     let (status, body) = call(&app.router, get("/api/library/albums?sort=name")).await;
     assert_eq!(status, StatusCode::OK);
@@ -386,6 +415,10 @@ async fn settings_keep_secrets_out_of_responses_and_enable_browsing() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["tracks"].as_array().unwrap().len(), 2);
     assert_eq!(body["tracks"][0]["title"], json!("Paper Lanterns"));
+    // Every track inherits the album cover, even when Navidrome reports
+    // per-track artwork ids that differ.
+    assert_eq!(body["tracks"][0]["coverArt"], json!("al-1"));
+    assert_eq!(body["tracks"][1]["coverArt"], json!("al-1"));
     // Server-side file paths must never cross the API boundary.
     assert!(!body.to_string().contains("secret/path"));
 
@@ -394,6 +427,8 @@ async fn settings_keep_secrets_out_of_responses_and_enable_browsing() {
     assert_eq!(body["artists"][0]["id"], json!("ar-1"));
     assert_eq!(body["albums"][0]["id"], json!("al-1"));
     assert_eq!(body["tracks"][0]["id"], json!("tr-1"));
+    assert_eq!(body["tracks"][0]["coverArt"], json!("al-1"));
+    assert_eq!(body["tracks"][1]["coverArt"], json!("al-1"));
 
     let (status, body) = call(&app.router, get("/api/library/playlists")).await;
     assert_eq!(status, StatusCode::OK);
@@ -402,6 +437,25 @@ async fn settings_keep_secrets_out_of_responses_and_enable_browsing() {
     let (status, body) = call(&app.router, get("/api/library/playlists/pl-1")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(body["tracks"][0]["coverArt"], json!("al-1"));
+    assert_eq!(body["tracks"][1]["coverArt"], json!("al-1"));
+
+    let (status, body) = call(&app.router, get("/api/discover")).await;
+    assert_eq!(status, StatusCode::OK);
+    let daily_mix = body["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["id"] == json!("daily-mix"))
+        .expect("daily mix section");
+    assert!(!daily_mix["tracks"].as_array().unwrap().is_empty());
+    assert!(
+        daily_mix["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|track| track["coverArt"] == json!("al-1"))
+    );
 
     // Covers are proxied, validated and cached locally.
     let response = app
@@ -819,4 +873,176 @@ async fn unreachable_navidrome_is_a_clean_failure() {
     let (status, body) = call(&app.router, get("/api/library/overview")).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(body["error"]["code"], json!("navidrome_unreachable"));
+}
+
+#[tokio::test]
+async fn artist_photo_settings_and_overrides_stay_private_and_work_offline() {
+    let (mock_url, mock_handle) = start_mock().await;
+    let app = test_app().await;
+    let (status, _) = call(
+        &app.router,
+        send_json(
+            "PUT",
+            "/api/settings/navidrome",
+            settings_body(&mock_url, "demo", Some(PASSWORD)),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = call(&app.router, get("/api/settings/artist-photos/spotify")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["configured"], json!(false));
+
+    // Both halves of the credential are required.
+    let (status, body) = call(
+        &app.router,
+        send_json(
+            "PUT",
+            "/api/settings/artist-photos/spotify",
+            json!({ "clientId": "client-id", "clientSecret": "spotify-super-secret" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["configured"], json!(true));
+    assert!(!body.to_string().contains("spotify-super-secret"));
+    assert_eq!(
+        app.secrets
+            .get(SPOTIFY_CLIENT_ID_ACCOUNT)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("client-id")
+    );
+    assert_eq!(
+        app.secrets
+            .get(SPOTIFY_CLIENT_SECRET_ACCOUNT)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("spotify-super-secret")
+    );
+    let db_bytes = tokio::fs::read(app._temp.path().join("test.db"))
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&db_bytes).contains("spotify-super-secret"));
+
+    let (status, body) = call(&app.router, get("/api/settings/artist-photos/spotify")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["configured"], json!(true));
+    assert!(body.get("clientSecret").is_none());
+    assert!(body.get("clientId").is_none());
+
+    // Turn online lookups off so the picker and image endpoint stay local.
+    let (status, _) = call(
+        &app.router,
+        send_json(
+            "PUT",
+            "/api/settings/preferences",
+            json!({ "externalArtistImages": false }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = call(&app.router, get("/api/library/artists/ar-1/photo-options")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["selected"], json!("automatic"));
+    assert_eq!(body["onlineEnabled"], json!(false));
+    assert_eq!(body["spotifyConfigured"], json!(true));
+    assert_eq!(body["candidates"], json!([]));
+
+    // A stored choice is reflected by the picker without exposing any secret.
+    let second_pool = db::connect(&app._temp.path().join("test.db"))
+        .await
+        .unwrap();
+    db::save_artist_photo_override(
+        &second_pool,
+        "ar-1",
+        "https://images.example.test/mina.jpg",
+        "custom",
+    )
+    .await
+    .unwrap();
+    let (status, body) = call(&app.router, get("/api/library/artists/ar-1/photo-options")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["selected"], json!("custom"));
+    assert_eq!(
+        body["customUrl"],
+        json!("https://images.example.test/mina.jpg")
+    );
+
+    // Invalid custom URLs are rejected before any network request.
+    let (status, body) = call(
+        &app.router,
+        send_json(
+            "PUT",
+            "/api/library/artists/ar-1/photo",
+            json!({ "source": "custom", "imageUrl": "http://images.example.test/mina.jpg" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], json!("validation"));
+
+    // Clearing a choice returns the artist to automatic selection.
+    let (status, body) = call(
+        &app.router,
+        axum::http::Request::builder()
+            .method("DELETE")
+            .uri("/api/library/artists/ar-1/photo")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], json!(true));
+    let (status, body) = call(&app.router, get("/api/library/artists/ar-1/photo-options")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["selected"], json!("automatic"));
+
+    // The local chain still works with online photos off.
+    let response = app
+        .router
+        .clone()
+        .oneshot(get("/api/library/artists/ar-1/image?size=128"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("image/")
+    );
+
+    // Removing Spotify credentials clears both Keychain entries.
+    let (status, body) = call(
+        &app.router,
+        axum::http::Request::builder()
+            .method("DELETE")
+            .uri("/api/settings/artist-photos/spotify")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["configured"], json!(false));
+    assert!(
+        app.secrets
+            .get(SPOTIFY_CLIENT_SECRET_ACCOUNT)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        app.secrets
+            .get(SPOTIFY_CLIENT_ID_ACCOUNT)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    mock_handle.abort();
 }

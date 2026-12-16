@@ -17,6 +17,9 @@ use shhhhify_server::{
     secrets::{KeychainStore, SecretStore},
     service,
     service::{
+        artist_images::{ArtistPhotoInput, ArtistPhotoOptions},
+        artist_photos::{PhotoProviderTestResponse, SpotifyPhotoInput, SpotifyPhotoSettings},
+        completeness::LibraryIntegrity,
         downloads::{DownloadAlbumDetail, DownloadAlbumResult, DownloadJob, DownloadSearchResults},
         playback::{PlaybackEventInput, PlayerState},
         preferences::Preferences,
@@ -123,6 +126,47 @@ async fn save_preferences(
 }
 
 #[tauri::command]
+async fn get_spotify_photo_settings(
+    state: tauri::State<'_, AppState>,
+) -> Result<SpotifyPhotoSettings, ApiError> {
+    let state = state.inner().clone();
+    service::artist_photos::get_spotify_settings(&state)
+        .await
+        .map(|json| json.0)
+}
+
+#[tauri::command]
+async fn save_spotify_photo_settings(
+    state: tauri::State<'_, AppState>,
+    input: SpotifyPhotoInput,
+) -> Result<SpotifyPhotoSettings, ApiError> {
+    let state = state.inner().clone();
+    service::artist_photos::save_spotify_settings(&state, input)
+        .await
+        .map(|json| json.0)
+}
+
+#[tauri::command]
+async fn delete_spotify_photo_settings(
+    state: tauri::State<'_, AppState>,
+) -> Result<SpotifyPhotoSettings, ApiError> {
+    let state = state.inner().clone();
+    service::artist_photos::delete_spotify_settings(&state)
+        .await
+        .map(|json| json.0)
+}
+
+#[tauri::command]
+async fn test_spotify_photo_settings(
+    state: tauri::State<'_, AppState>,
+) -> Result<PhotoProviderTestResponse, ApiError> {
+    let state = state.inner().clone();
+    service::artist_photos::test_spotify_settings(&state)
+        .await
+        .map(|json| json.0)
+}
+
+#[tauri::command]
 async fn library_overview(state: tauri::State<'_, AppState>) -> Result<LibraryOverview, ApiError> {
     let state = state.inner().clone();
     service::library::overview(&state).await.map(|json| json.0)
@@ -145,6 +189,34 @@ async fn library_artist(
     service::library::artist(&state, &id)
         .await
         .map(|json| json.0)
+}
+
+#[tauri::command]
+async fn library_artist_photo_options(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<ArtistPhotoOptions, ApiError> {
+    let state = state.inner().clone();
+    service::artist_images::artist_photo_options(&state, &id).await
+}
+
+#[tauri::command]
+async fn library_artist_save_photo(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    input: ArtistPhotoInput,
+) -> Result<serde_json::Value, ApiError> {
+    let state = state.inner().clone();
+    service::artist_images::save_artist_photo(&state, &id, input).await
+}
+
+#[tauri::command]
+async fn library_artist_clear_photo(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<serde_json::Value, ApiError> {
+    let state = state.inner().clone();
+    service::artist_images::clear_artist_photo(&state, &id).await
 }
 
 #[tauri::command]
@@ -357,6 +429,16 @@ async fn downloads_jobs(state: tauri::State<'_, AppState>) -> Result<Vec<Downloa
 }
 
 #[tauri::command]
+async fn downloads_integrity(
+    state: tauri::State<'_, AppState>,
+    refresh: Option<String>,
+) -> Result<LibraryIntegrity, ApiError> {
+    let state = state.inner().clone();
+    let refresh = matches!(refresh.as_deref(), Some("1" | "true" | "yes"));
+    service::completeness::library_integrity(&state, refresh).await
+}
+
+#[tauri::command]
 async fn downloads_retry(
     state: tauri::State<'_, AppState>,
     id: String,
@@ -460,9 +542,16 @@ fn main() {
             navidrome_status,
             get_preferences,
             save_preferences,
+            get_spotify_photo_settings,
+            save_spotify_photo_settings,
+            delete_spotify_photo_settings,
+            test_spotify_photo_settings,
             library_overview,
             library_artists,
             library_artist,
+            library_artist_photo_options,
+            library_artist_save_photo,
+            library_artist_clear_photo,
             library_albums,
             library_album,
             library_playlists,
@@ -481,6 +570,7 @@ fn main() {
             downloads_album,
             downloads_enqueue_album,
             downloads_jobs,
+            downloads_integrity,
             downloads_retry,
             downloads_cancel,
             downloads_remove,
@@ -516,12 +606,20 @@ fn main() {
                 let id = percent_encoding::percent_decode_str(&raw_id)
                     .decode_utf8_lossy()
                     .to_string();
-                let size = parsed.and_then(|url| {
+                let query = parsed.as_ref();
+                let size = query.and_then(|url| {
                     url.query_pairs()
                         .find(|(key, _)| key == "size")
                         .and_then(|(_, value)| value.parse::<u32>().ok())
                 });
-                let result = service::artist_images::artist_image(&state, &id, size).await;
+                let provider = query.and_then(|url| {
+                    url.query_pairs()
+                        .find(|(key, _)| key == "provider")
+                        .map(|(_, value)| value.into_owned())
+                });
+                let result =
+                    service::artist_images::artist_image(&state, &id, size, provider.as_deref())
+                        .await;
                 let response = match result {
                     Ok(data) => tauri::http::Response::builder()
                         .status(200)

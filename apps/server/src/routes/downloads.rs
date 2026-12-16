@@ -6,8 +6,11 @@ use serde::Deserialize;
 
 use crate::{
     error::ApiError,
-    service::downloads::{
-        self, DownloadAlbumDetail, DownloadAlbumResult, DownloadJob, DownloadSearchResults,
+    service::{
+        completeness::{self, LibraryIntegrity},
+        downloads::{
+            self, DownloadAlbumDetail, DownloadAlbumResult, DownloadJob, DownloadSearchResults,
+        },
     },
     state::AppState,
 };
@@ -52,6 +55,19 @@ pub async fn enqueue_album(
 
 pub async fn jobs(State(state): State<AppState>) -> Result<Json<Vec<DownloadJob>>, ApiError> {
     downloads::list_jobs(&state.pool).await.map(Json)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IntegrityQuery {
+    refresh: Option<String>,
+}
+
+pub async fn integrity(
+    State(state): State<AppState>,
+    Query(query): Query<IntegrityQuery>,
+) -> Result<Json<LibraryIntegrity>, ApiError> {
+    let refresh = matches!(query.refresh.as_deref(), Some("1" | "true" | "yes"));
+    completeness::library_integrity(&state, refresh).await.map(Json)
 }
 
 pub async fn retry(

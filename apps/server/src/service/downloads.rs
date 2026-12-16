@@ -40,6 +40,8 @@ pub struct DownloadAlbumResult {
     pub year: Option<u32>,
     #[serde(default)]
     pub track_count: Option<u32>,
+    #[serde(default)]
+    pub genre: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -103,6 +105,10 @@ pub struct DownloadJob {
     pub year: Option<u32>,
     pub cover_url: String,
     pub tracks: Vec<DownloadTrack>,
+    #[serde(default)]
+    pub collection_id: Option<String>,
+    #[serde(default)]
+    pub replaces_album_id: Option<String>,
     pub status: String,
     pub progress: f64,
     pub step: String,
@@ -131,6 +137,8 @@ fn row_to_job(row: &sqlx::sqlite::SqliteRow) -> Option<DownloadJob> {
         year: year.and_then(|value| u32::try_from(value).ok()),
         cover_url: row.try_get("cover_url").ok()?,
         tracks,
+        collection_id: row.try_get("collection_id").ok().flatten(),
+        replaces_album_id: row.try_get("replaces_album_id").ok().flatten(),
         status: row.try_get("status").ok()?,
         progress: row.try_get("progress").ok()?,
         step: row.try_get("step").ok()?,
@@ -143,8 +151,8 @@ fn row_to_job(row: &sqlx::sqlite::SqliteRow) -> Option<DownloadJob> {
 
 pub async fn list_jobs(pool: &SqlitePool) -> Result<Vec<DownloadJob>, ApiError> {
     let rows = sqlx::query(
-        "SELECT id, artist, album, year, cover_url, tracks_json, status, progress, step, error,
-                published_path, created_at, updated_at
+        "SELECT id, artist, album, year, cover_url, tracks_json, collection_id, replaces_album_id,
+                status, progress, step, error, published_path, created_at, updated_at
          FROM download_jobs ORDER BY created_at DESC LIMIT 60",
     )
     .fetch_all(pool)
@@ -154,8 +162,8 @@ pub async fn list_jobs(pool: &SqlitePool) -> Result<Vec<DownloadJob>, ApiError> 
 
 async fn get_job(pool: &SqlitePool, id: &str) -> Result<Option<DownloadJob>, ApiError> {
     let row = sqlx::query(
-        "SELECT id, artist, album, year, cover_url, tracks_json, status, progress, step, error,
-                published_path, created_at, updated_at
+        "SELECT id, artist, album, year, cover_url, tracks_json, collection_id, replaces_album_id,
+                status, progress, step, error, published_path, created_at, updated_at
          FROM download_jobs WHERE id = ?",
     )
     .bind(id)
@@ -240,6 +248,11 @@ fn parse_album_result(item: &Value) -> Option<DownloadAlbumResult> {
             .get("trackCount")
             .and_then(Value::as_u64)
             .map(|count| count as u32),
+        genre: item
+            .get("primaryGenreName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
     })
 }
 
@@ -510,6 +523,11 @@ async fn fetch_album_detail(
                 artwork_url: artwork_url(item),
                 year: year_of(item),
                 track_count: Some(tracks.len() as u32),
+                genre: item
+                    .get("primaryGenreName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
             })
         });
     }
@@ -534,14 +552,32 @@ pub async fn album_detail(
     fetch_album_detail(state, collection_id).await
 }
 
+async fn find_active_job_by_collection(
+    pool: &SqlitePool,
+    collection_id: &str,
+) -> Result<Option<DownloadJob>, ApiError> {
+    let row = sqlx::query(
+        "SELECT id, artist, album, year, cover_url, tracks_json, collection_id, replaces_album_id,
+                status, progress, step, error, published_path, created_at, updated_at
+         FROM download_jobs
+         WHERE collection_id = ?
+           AND status IN ('queued','downloading','processing','transferring','verifying','waiting_navidrome')
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(collection_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.as_ref().and_then(row_to_job))
+}
+
 async fn find_duplicate_job(
     pool: &SqlitePool,
     artist: &str,
     album: &str,
 ) -> Result<Option<DownloadJob>, ApiError> {
     let row = sqlx::query(
-        "SELECT id, artist, album, year, cover_url, tracks_json, status, progress, step, error,
-                published_path, created_at, updated_at
+        "SELECT id, artist, album, year, cover_url, tracks_json, collection_id, replaces_album_id,
+                status, progress, step, error, published_path, created_at, updated_at
          FROM download_jobs
          WHERE artist = ? COLLATE NOCASE AND album = ? COLLATE NOCASE
            AND status IN ('queued','downloading','processing','transferring','verifying','waiting_navidrome')
@@ -554,6 +590,14 @@ async fn find_duplicate_job(
     Ok(row.as_ref().and_then(row_to_job))
 }
 
+fn album_cover_url(catalogue_url: &str, fallback_url: &str) -> String {
+    if catalogue_url.trim().is_empty() {
+        fallback_url.to_string()
+    } else {
+        catalogue_url.to_string()
+    }
+}
+
 pub async fn enqueue_album(
     state: &AppState,
     input: DownloadAlbumResult,
@@ -563,25 +607,68 @@ pub async fn enqueue_album(
     if name.is_empty() || artist.is_empty() || input.collection_id.trim().is_empty() {
         return Err(ApiError::validation("That album result is incomplete."));
     }
+    if let Some(existing) = find_active_job_by_collection(&state.pool, &input.collection_id).await? {
+        return Ok(existing);
+    }
     if let Some(existing) = find_duplicate_job(&state.pool, artist, name).await? {
         return Ok(existing);
     }
 
-    // Avoid downloading an album that Navidrome already has.
+    // The album is the unit of ownership. A complete album is never downloaded
+    // again; an incomplete one is replaced as a whole by the exact edition that
+    // was checked. Unverified albums are left untouched.
+    let mut replacement: Option<crate::navidrome::models::AlbumSummary> = None;
+    let mut owned_unverified: Option<String> = None;
     if let Ok(client) = state.navidrome_client().await {
         if let Ok(found) = client.search(name).await {
-            let already_owned = found.albums.iter().any(|album| {
-                album.name.eq_ignore_ascii_case(name)
-                    && album
-                        .artist
-                        .as_deref()
-                        .is_some_and(|album_artist| album_artist.eq_ignore_ascii_case(artist))
-            });
-            if already_owned {
-                return Err(ApiError::validation(
-                    "That album is already in your Navidrome library.",
-                ));
+            let wanted_artist = super::completeness::normalize_identity(artist);
+            let wanted_album = super::completeness::normalize_identity(name);
+            for owned in found.albums.iter().filter(|album| {
+                super::completeness::normalize_identity(album.artist.as_deref().unwrap_or(""))
+                    == wanted_artist
+                    && super::completeness::normalize_identity(&album.name) == wanted_album
+            }) {
+                let Ok(detail) = client.get_album(&owned.id).await else {
+                    continue;
+                };
+                let status = super::completeness::check_album_with_tracks(
+                    state,
+                    &detail.album,
+                    &detail.tracks,
+                    false,
+                )
+                .await;
+                match status.status.as_str() {
+                    super::completeness::COMPLETE => {
+                        return Err(ApiError::validation(
+                            "That album is already complete in your Navidrome library.",
+                        ));
+                    }
+                    super::completeness::INCOMPLETE => {
+                        if status.canonical_collection_id.as_deref()
+                            == Some(input.collection_id.as_str())
+                        {
+                            replacement = Some(detail.album);
+                            break;
+                        }
+                        return Err(ApiError::validation(
+                            "This album is already in Navidrome as another edition. Only the checked edition can replace it.",
+                        ));
+                    }
+                    _ => {
+                        owned_unverified = Some(
+                            status.reason.clone(),
+                        );
+                    }
+                }
             }
+        }
+    }
+    if replacement.is_none() {
+        if let Some(reason) = owned_unverified {
+            return Err(ApiError::validation(format!(
+                "This album is already in Navidrome but was not replaced automatically: {reason}"
+            )));
         }
     }
 
@@ -592,24 +679,53 @@ pub async fn enqueue_album(
             "No downloadable tracks were listed for that album.",
         ));
     }
-    let cover_url = if input.artwork_url.is_empty() {
-        detail.album.artwork_url
-    } else {
-        input.artwork_url.clone()
-    };
+    // Always embed the album's catalogue cover, never artwork supplied by the
+    // client (a track search result can carry a different single cover).
+    let cover_url = album_cover_url(&detail.album.artwork_url, &input.artwork_url);
     let id = Uuid::new_v4().to_string();
     let tracks_json = serde_json::to_string(&tracks)
         .map_err(|error| ApiError::internal("could not encode download tracks", error))?;
+    // For a replacement, keep the library's own artist/album folder names so
+    // the atomic swap targets the existing directory on the server.
+    let job_artist = replacement
+        .as_ref()
+        .and_then(|album| album.artist.clone())
+        .unwrap_or_else(|| artist.to_string());
+    let job_album = replacement
+        .as_ref()
+        .map(|album| album.name.clone())
+        .unwrap_or_else(|| name.to_string());
+    let replaces_album_id = replacement.as_ref().map(|album| album.id.clone());
+    if replacement.is_some() {
+        // Older completed jobs for the same album must no longer offer to
+        // remove or define the completeness reference for the new copy.
+        sqlx::query(
+            "UPDATE download_jobs
+             SET status = 'removed', step = 'Superseded by a complete album replacement',
+                 error = NULL, published_path = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE artist = ? COLLATE NOCASE AND album = ? COLLATE NOCASE
+               AND status = 'completed'",
+        )
+        .bind(&job_artist)
+        .bind(&job_album)
+        .execute(&state.pool)
+        .await?;
+    }
     sqlx::query(
-        "INSERT INTO download_jobs (id, artist, album, year, cover_url, tracks_json, status, progress, step)
-         VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, 'Queued')",
+        "INSERT INTO download_jobs
+           (id, artist, album, year, cover_url, tracks_json, collection_id, replaces_album_id,
+            status, progress, step)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 'Queued')",
     )
     .bind(&id)
-    .bind(artist)
-    .bind(name)
+    .bind(&job_artist)
+    .bind(&job_album)
     .bind(input.year.map(i64::from))
     .bind(cover_url)
     .bind(tracks_json)
+    .bind(&input.collection_id)
+    .bind(&replaces_album_id)
     .execute(&state.pool)
     .await?;
     spawn_job(state.clone(), id.clone());
@@ -742,6 +858,7 @@ pub async fn remove_job_album(state: &AppState, id: &str) -> Result<DownloadJob,
     .bind(id)
     .execute(&state.pool)
     .await?;
+    let _ = super::completeness::invalidate_identity(&state.pool, &job.artist, &job.album).await;
     get_job(&state.pool, id).await?.ok_or_else(|| {
         ApiError::new(
             axum::http::StatusCode::NOT_FOUND,
@@ -940,6 +1057,51 @@ pub fn spawn_job(state: AppState, job_id: String) {
     });
 }
 
+enum PostPublishVerification {
+    Complete,
+    Incomplete(Vec<DownloadTrack>),
+    Unverified(String),
+}
+
+/// After Navidrome has scanned the published album, confirm that it exposes
+/// every catalogue track. Byte-identical uploads are not enough: only a
+/// complete album in the library is marked as a completed download.
+async fn verify_published_album(state: &AppState, job: &DownloadJob) -> PostPublishVerification {
+    let Ok(client) = state.navidrome_client().await else {
+        return PostPublishVerification::Unverified(
+            "Navidrome is not connected, so the published album could not be verified.".into(),
+        );
+    };
+    let wanted_artist = super::completeness::normalize_identity(&job.artist);
+    let wanted_album = super::completeness::normalize_identity(&job.album);
+    for attempt in 0..8 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        let Ok(found) = client.search(&job.album).await else {
+            continue;
+        };
+        for candidate in found.albums.iter().filter(|album| {
+            super::completeness::normalize_identity(album.artist.as_deref().unwrap_or(""))
+                == wanted_artist
+                && super::completeness::normalize_identity(&album.name) == wanted_album
+        }) {
+            let Ok(detail) = client.get_album(&candidate.id).await else {
+                continue;
+            };
+            let missing =
+                super::completeness::missing_expected_tracks(&job.tracks, &detail.tracks);
+            if missing.is_empty() {
+                return PostPublishVerification::Complete;
+            }
+            return PostPublishVerification::Incomplete(missing);
+        }
+    }
+    PostPublishVerification::Unverified(
+        "The album was published, but Navidrome did not show all its tracks after the scan.".into(),
+    )
+}
+
 async fn run_job(state: &AppState, job_id: &str) {
     let Some(job) = get_job(&state.pool, job_id).await.ok().flatten() else {
         return;
@@ -948,16 +1110,57 @@ async fn run_job(state: &AppState, job_id: &str) {
     let outcome: Result<String, String> = run_job_inner(state, &job, &mut progress).await;
     match outcome {
         Ok(published_path) => {
-            let _ = update_job(
-                &state.pool,
-                &job.id,
-                "completed",
-                100.0,
-                "Available in Navidrome",
-                None,
-                Some(&published_path),
-            )
-            .await;
+            let _ = super::completeness::invalidate_identity(&state.pool, &job.artist, &job.album)
+                .await;
+            match verify_published_album(state, &job).await {
+                PostPublishVerification::Complete => {
+                    let _ = update_job(
+                        &state.pool,
+                        &job.id,
+                        "completed",
+                        100.0,
+                        "Complete album available in Navidrome",
+                        None,
+                        Some(&published_path),
+                    )
+                    .await;
+                }
+                PostPublishVerification::Incomplete(missing) => {
+                    let names: Vec<&str> = missing
+                        .iter()
+                        .take(3)
+                        .map(|track| track.title.as_str())
+                        .collect();
+                    let message = format!(
+                        "{} catalogue track(s) are missing in Navidrome after the scan: {}{}",
+                        missing.len(),
+                        names.join(", "),
+                        if missing.len() > names.len() { "…" } else { "" }
+                    );
+                    let _ = update_job(
+                        &state.pool,
+                        &job.id,
+                        "incomplete",
+                        99.0,
+                        "Incomplete in Navidrome",
+                        Some(&message),
+                        Some(&published_path),
+                    )
+                    .await;
+                }
+                PostPublishVerification::Unverified(message) => {
+                    let _ = update_job(
+                        &state.pool,
+                        &job.id,
+                        "unverified",
+                        99.0,
+                        "Could not verify in Navidrome",
+                        Some(&message),
+                        Some(&published_path),
+                    )
+                    .await;
+                }
+            }
         }
         Err(_message) if state.downloads.is_cancelled(job_id) => {
             let _ = update_job(
@@ -1214,6 +1417,7 @@ async fn run_job_inner(
     let artist = job.artist.clone();
     let album = job.album.clone();
     let files = processed.clone();
+    let replaces_existing = job.replaces_album_id.is_some();
     let public_key_value = public_key.public_key.clone();
     let publish_result = tokio::task::spawn_blocking(move || {
         publish_album(
@@ -1225,6 +1429,7 @@ async fn run_job_inner(
             &artist,
             &album,
             &files,
+            replaces_existing,
         )
     })
     .await
@@ -1279,4 +1484,24 @@ async fn run_job_inner(
     }
     let _ = tokio::fs::remove_dir_all(&workspace).await;
     Ok(published_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::album_cover_url;
+
+    #[test]
+    fn album_downloads_prefer_the_catalogue_cover() {
+        assert_eq!(
+            album_cover_url(
+                "https://catalogue/album-cover.jpg",
+                "https://single/cover.jpg"
+            ),
+            "https://catalogue/album-cover.jpg"
+        );
+        assert_eq!(
+            album_cover_url("", "https://fallback/cover.jpg"),
+            "https://fallback/cover.jpg"
+        );
+    }
 }

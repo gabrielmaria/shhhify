@@ -70,3 +70,16 @@ export function safeDecode(value: string): string {
     return value;
   }
 }
+
+export function formatPlayCount(value: number | undefined | null): string {
+  if (value === undefined || value === null || !Number.isFinite(value) || value <= 0) return '—';
+  if (value >= 1_000_000) {
+    const millions = value / 1_000_000;
+    return `${millions.toFixed(millions >= 10 ? 0 : 1).replace(/\.0$/, '')}M`;
+  }
+  if (value >= 1_000) {
+    const thousands = value / 1_000;
+    return `${thousands.toFixed(thousands >= 10 ? 0 : 1).replace(/\.0$/, '')}K`;
+  }
+  return String(Math.round(value));
+}

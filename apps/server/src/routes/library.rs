@@ -34,6 +34,7 @@ pub async fn artist(
 #[derive(Debug, Deserialize)]
 pub struct ArtistImageQuery {
     size: Option<u32>,
+    provider: Option<String>,
 }
 
 pub async fn artist_image(
@@ -41,7 +42,8 @@ pub async fn artist_image(
     Path(id): Path<String>,
     Query(query): Query<ArtistImageQuery>,
 ) -> Result<Response, ApiError> {
-    let data = artist_images::artist_image(&state, &id, query.size).await?;
+    let data =
+        artist_images::artist_image(&state, &id, query.size, query.provider.as_deref()).await?;
     let mut response = data.bytes.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -53,6 +55,34 @@ pub async fn artist_image(
         HeaderValue::from_static("private, max-age=86400"),
     );
     Ok(response)
+}
+
+pub async fn artist_photo_options(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<artist_images::ArtistPhotoOptions>, ApiError> {
+    artist_images::artist_photo_options(&state, &id)
+        .await
+        .map(Json)
+}
+
+pub async fn save_artist_photo(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<artist_images::ArtistPhotoInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    artist_images::save_artist_photo(&state, &id, input)
+        .await
+        .map(Json)
+}
+
+pub async fn clear_artist_photo(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    artist_images::clear_artist_photo(&state, &id)
+        .await
+        .map(Json)
 }
 
 #[derive(Debug, Deserialize)]

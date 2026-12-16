@@ -112,6 +112,24 @@ const playlists = [
   duration: playlist.entry.reduce((sum, id) => sum + (tracks.get(id)?.duration ?? 0), 0),
 }));
 
+const artistBiographies = {
+  'ar-1': '<p>Mina Vale makes slow, luminous pop songs about rooms, weather and the quiet parts of the day. Based between Lisbon and Porto, she records with a small group of friends and releases everything herself.</p>',
+  'ar-2': '<p>The Long Rooms are a folk-leaning trio who write about distance, maps and the people who wait at the other end of a journey.</p>',
+  'ar-3': '<p>Ivo Mar builds electronic music from field recordings, old drum machines and late-night bus rides.</p>',
+  'ar-4': '<p>Lumen Field is an ambient project centred on soft synths, tape loops and patient repetition.</p>',
+  'ar-5': '<p>Ana Pera writes warm MPB songs with close harmonies and a fondness for open windows.</p>',
+  'ar-6': '<p>Sora Haze makes dream pop for blue hours and long motorways.</p>',
+};
+
+const similarArtistIds = {
+  'ar-1': ['ar-6', 'ar-5', 'ar-4'],
+  'ar-2': ['ar-5', 'ar-1'],
+  'ar-3': ['ar-4', 'ar-6'],
+  'ar-4': ['ar-3', 'ar-1'],
+  'ar-5': ['ar-1', 'ar-2'],
+  'ar-6': ['ar-1', 'ar-3'],
+};
+
 function artistShort(artist) {
   return {
     ...artist,
@@ -194,6 +212,29 @@ async function handle(req, res) {
     const artist = artists.find((item) => item.id === params.get('id'));
     if (!artist) return fail(res, 70, 'Artist not found');
     sendJson(res, subsonic({ artist: { ...artistShort(artist), album: allAlbums.filter((album) => album.artistId === artist.id).map(publicAlbum) } }));
+    return;
+  }
+
+  if (method === 'getTopSongs') {
+    const artistName = params.get('artist') ?? '';
+    const count = Number(params.get('count') ?? 50);
+    const top = allTracks
+      .filter((track) => track.artist === artistName)
+      .sort((left, right) => (right.playCount ?? 0) - (left.playCount ?? 0))
+      .slice(0, count)
+      .map(publicTrack);
+    sendJson(res, subsonic({ topSongs: { song: top } }));
+    return;
+  }
+
+  if (method === 'getArtistInfo2') {
+    const artist = artists.find((item) => item.id === params.get('id'));
+    if (!artist) return fail(res, 70, 'Artist not found');
+    const similarArtist = (similarArtistIds[artist.id] ?? [])
+      .map((id) => artists.find((item) => item.id === id))
+      .filter(Boolean)
+      .map(artistShort);
+    sendJson(res, subsonic({ artistInfo2: { biography: artistBiographies[artist.id] ?? '', similarArtist } }));
     return;
   }
 

@@ -1,5 +1,7 @@
+import { useEffect } from 'preact/hooks';
 import {
   ListMusic,
+  ListPlus,
   Pause,
   Play,
   Repeat,
@@ -15,10 +17,54 @@ import { Artwork } from './components';
 import { formatDuration } from './format';
 import { usePlayer } from './player';
 
+function QueueToast() {
+  const player = usePlayer();
+  const notice = player.queueNotice;
+  const dismiss = player.dismissQueueNotice;
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => dismiss(), 3200);
+    return () => window.clearTimeout(timer);
+  }, [notice?.id, dismiss]);
+
+  return (
+    <div class="queue-toast-region" role="status" aria-live="polite">
+      {notice ? (
+        <div class="queue-toast" key={notice.id}>
+          <span class="queue-toast__icon" aria-hidden="true">
+            <ListPlus size={17} strokeWidth={1.9} />
+          </span>
+          <span class="queue-toast__copy">
+            <strong>Added to queue</strong>
+            <small title={notice.track.title}>{notice.track.title}</small>
+          </span>
+          <button
+            type="button"
+            class="queue-toast__action"
+            onClick={() => {
+              player.setQueueOpen(true);
+              dismiss();
+            }}
+          >
+            Open queue
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function PlayerBar() {
   const player = usePlayer();
   const track = player.currentTrack;
-  if (!track) return null;
+  if (!track) {
+    return (
+      <div class="player-dock">
+        <QueueToast />
+      </div>
+    );
+  }
 
   const duration = Number.isFinite(player.duration) && player.duration > 0
     ? player.duration
@@ -28,6 +74,7 @@ export function PlayerBar() {
 
   return (
     <div class="player-dock">
+      <QueueToast />
       {player.queueOpen ? (
         <aside class="queue-panel" aria-label="Playback queue">
           <header class="queue-panel__head">

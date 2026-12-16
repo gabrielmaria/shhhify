@@ -59,10 +59,35 @@ export async function invokeApi<T>(
       command = 'save_preferences';
       args = { input: body };
     } else throw new ApiError(405, 'method_not_allowed', 'Method not allowed.');
+  } else if (route === '/api/settings/artist-photos/spotify') {
+    if (verb === 'GET') command = 'get_spotify_photo_settings';
+    else if (verb === 'PUT') {
+      command = 'save_spotify_photo_settings';
+      args = { input: body };
+    } else if (verb === 'DELETE') command = 'delete_spotify_photo_settings';
+    else throw new ApiError(405, 'method_not_allowed', 'Method not allowed.');
+  } else if (route === '/api/settings/artist-photos/spotify/test' && verb === 'POST') {
+    command = 'test_spotify_photo_settings';
   } else if (route === '/api/library/overview' && verb === 'GET') {
     command = 'library_overview';
   } else if (route === '/api/library/artists' && verb === 'GET') {
     command = 'library_artists';
+  } else if (route.startsWith('/api/library/artists/') && route.endsWith('/photo-options') && verb === 'GET') {
+    command = 'library_artist_photo_options';
+    args = {
+      id: decodeSegment(route.slice('/api/library/artists/'.length, -'/photo-options'.length)),
+    };
+  } else if (route.startsWith('/api/library/artists/') && route.endsWith('/photo')) {
+    const id = decodeSegment(route.slice('/api/library/artists/'.length, -'/photo'.length));
+    if (verb === 'PUT') {
+      command = 'library_artist_save_photo';
+      args = { id, input: body };
+    } else if (verb === 'DELETE') {
+      command = 'library_artist_clear_photo';
+      args = { id };
+    } else {
+      throw new ApiError(405, 'method_not_allowed', 'Method not allowed.');
+    }
   } else if (route.startsWith('/api/library/artists/') && verb === 'GET') {
     command = 'library_artist';
     args = { id: decodeSegment(route.slice('/api/library/artists/'.length)) };
@@ -128,6 +153,9 @@ export async function invokeApi<T>(
     args = { input: body };
   } else if (route === '/api/downloads/jobs' && verb === 'GET') {
     command = 'downloads_jobs';
+  } else if (route === '/api/downloads/integrity' && verb === 'GET') {
+    command = 'downloads_integrity';
+    args = { refresh: url.searchParams.get('refresh') };
   } else if (route.startsWith('/api/downloads/jobs/') && route.endsWith('/retry') && verb === 'POST') {
     command = 'downloads_retry';
     args = { id: decodeSegment(route.slice('/api/downloads/jobs/'.length, -'/retry'.length)) };

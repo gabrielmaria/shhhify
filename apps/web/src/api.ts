@@ -89,13 +89,20 @@ export function coverUrl(coverArt: string | undefined | null, size = 500): strin
   return `/api/covers/${encodeURIComponent(coverArt)}?size=${safeSize}`;
 }
 
-export function artistImageUrl(artistId: string, size = 600): string | null {
+export function artistImageUrl(
+  artistId: string,
+  size = 600,
+  options: { provider?: string; version?: string | number } = {},
+): string | null {
   if (!artistId) return null;
   const safeSize = Math.min(1200, Math.max(64, size));
+  const query = new URLSearchParams({ size: String(safeSize) });
+  if (options.provider) query.set('provider', options.provider);
+  if (options.version !== undefined) query.set('v', String(options.version));
   if (isTauriRuntime()) {
-    return `artist://localhost/${encodeURIComponent(artistId)}?size=${safeSize}`;
+    return `artist://localhost/${encodeURIComponent(artistId)}?${query.toString()}`;
   }
-  return `/api/library/artists/${encodeURIComponent(artistId)}/image?size=${safeSize}`;
+  return `/api/library/artists/${encodeURIComponent(artistId)}/image?${query.toString()}`;
 }
 
 export function streamUrl(trackId: string): string {

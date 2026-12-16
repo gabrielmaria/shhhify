@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use reqwest::{Client, redirect::Policy};
@@ -15,7 +15,25 @@ use crate::{db, error::ApiError, navidrome::NavidromeClient, secrets::SecretStor
 pub const NAVIDROME_SECRET_ACCOUNT: &str = "navidrome-password";
 pub const SFTP_PRIVATE_KEY_ACCOUNT: &str = "sftp-private-key";
 pub const YOUTUBE_COOKIES_ACCOUNT: &str = "youtube-cookies";
+pub const SPOTIFY_CLIENT_ID_ACCOUNT: &str = "spotify-client-id";
+pub const SPOTIFY_CLIENT_SECRET_ACCOUNT: &str = "spotify-client-secret";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Short-lived Spotify Client Credentials token. It lives only in memory.
+#[derive(Debug, Clone)]
+pub struct SpotifyToken {
+    pub value: String,
+    pub expires_at: Instant,
+}
+
+/// A cached artist-name lookup against a public photo provider. The URL is
+/// `None` when the provider had no exact match, so repeated image sizes and
+/// page loads do not hammer the same directory.
+#[derive(Debug, Clone)]
+pub struct ProviderLookup {
+    pub url: Option<String>,
+    pub expires_at: Instant,
+}
 
 pub struct DownloadRuntime {
     pub semaphore: Arc<Semaphore>,
@@ -61,6 +79,9 @@ pub struct AppState {
     pub cover_cache_dir: PathBuf,
     pub web_dir: PathBuf,
     pub downloads: Arc<DownloadRuntime>,
+    pub spotify_token: Arc<AsyncMutex<Option<SpotifyToken>>>,
+    pub provider_lookups: Arc<Mutex<HashMap<String, ProviderLookup>>>,
+    pub provider_slots: Arc<Semaphore>,
     artist_image_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
@@ -87,6 +108,9 @@ impl AppState {
             cover_cache_dir,
             web_dir,
             downloads: Arc::new(DownloadRuntime::new(2)),
+            spotify_token: Arc::new(AsyncMutex::new(None)),
+            provider_lookups: Arc::new(Mutex::new(HashMap::new())),
+            provider_slots: Arc::new(Semaphore::new(4)),
             artist_image_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }

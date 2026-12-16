@@ -40,7 +40,9 @@ const STATUS_LABEL: Record<string, string> = {
   transferring: 'Transferring',
   verifying: 'Verifying',
   waiting_navidrome: 'Waiting for Navidrome',
-  completed: 'Completed',
+  completed: 'Complete',
+  incomplete: 'Incomplete in Navidrome',
+  unverified: 'Not verified',
   partial: 'Partial',
   failed: 'Failed',
   cancelled: 'Cancelled',
@@ -52,7 +54,8 @@ type JobAction = 'retry' | 'cancel' | 'remove';
 
 function statusTone(status: string): string {
   if (status === 'completed') return 'ok';
-  if (status === 'failed' || status === 'partial') return 'bad';
+  if (status === 'failed' || status === 'partial' || status === 'incomplete') return 'bad';
+  if (status === 'unverified') return 'quiet';
   if (status === 'cancelled' || status === 'removed') return 'quiet';
   return 'active';
 }

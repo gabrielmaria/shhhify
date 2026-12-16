@@ -19,6 +19,7 @@ import { useConnection } from '../connection';
 import { usePageTitle, useResource } from '../hooks';
 import { Link } from '../router';
 import type { NavidromeSettings, Preferences, ServerInfo, TestResponse } from '../types';
+import { ArtistPhotoAccess } from './ArtistPhotoAccess';
 import { SftpPanel } from './SftpPanel';
 
 interface TestFeedback {
@@ -463,8 +464,9 @@ export function SettingsPage() {
             <div class="preference-row__copy">
               <strong>Find portraits online</strong>
               <p>
-                Searches public artist directories first, then falls back to Navidrome artwork,
-                an album cover, or a generated initials avatar.
+                Searches enabled artist directories first, then falls back to Navidrome artwork,
+                an album cover, or a generated initials avatar. You can also choose a specific
+                photo on any artist page.
               </p>
             </div>
             <button
@@ -486,9 +488,11 @@ export function SettingsPage() {
             </p>
           ) : null}
           <p class="preference-row__note">
-            Only the artist name is sent to public directories (Deezer and Wikipedia). Images are
-            cached on this Mac, and turning this off keeps all lookups inside Navidrome.
+            Only the artist name is sent to enabled public directories (Spotify when connected,
+            plus Deezer and Wikipedia). Images are cached on this Mac, and turning this off keeps
+            automatic lookups inside Navidrome.
           </p>
+          <ArtistPhotoAccess />
         </section>
 
         <SftpPanel />

@@ -95,6 +95,23 @@ pub struct ArtistDetail {
     #[serde(flatten)]
     pub artist: ArtistSummary,
     pub albums: Vec<AlbumSummary>,
+    /// Enriched by the library service from `getTopSongs`. Empty when the
+    /// server does not support the endpoint or the artist has no tracks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_tracks: Vec<Track>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biography: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub similar_artists: Vec<ArtistSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biography: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub similar_artists: Vec<ArtistSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +120,10 @@ pub struct AlbumDetail {
     #[serde(flatten)]
     pub album: AlbumSummary,
     pub tracks: Vec<Track>,
+    /// Populated by the library service when an album page is opened. The
+    /// Navidrome client itself leaves this empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completeness: Option<crate::service::completeness::AlbumCompleteness>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -288,4 +309,20 @@ pub(crate) fn parse_playlist_list(value: &Value) -> Vec<PlaylistSummary> {
         .into_iter()
         .filter_map(parse_playlist)
         .collect()
+}
+
+pub(crate) fn parse_artist_info(root: &Value) -> Option<ArtistInfo> {
+    let info = root.get("artistInfo2").or_else(|| root.get("artistInfo"))?;
+    let biography = str_field(info, "biography").and_then(|text| {
+        let trimmed = text.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    });
+    let similar_artists = value_list(info.get("similarArtist"))
+        .into_iter()
+        .filter_map(parse_artist)
+        .collect();
+    Some(ArtistInfo {
+        biography,
+        similar_artists,
+    })
 }

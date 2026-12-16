@@ -1,4 +1,6 @@
 pub mod artist_images;
+pub mod artist_photos;
+pub mod completeness;
 pub mod covers;
 pub mod downloads;
 pub mod library;

@@ -64,16 +64,106 @@ pub async fn delete_navidrome(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppPreferences {
     pub external_artist_images: bool,
+    /// Incremented whenever photo providers or the online switch change so
+    /// cached portraits from an older configuration are not reused.
+    pub artist_photo_revision: i64,
 }
 
 pub async fn load_preferences(pool: &SqlitePool) -> Result<AppPreferences, sqlx::Error> {
-    let row: Option<(i64,)> =
-        sqlx::query_as("SELECT external_artist_images FROM app_preferences WHERE id = 1")
-            .fetch_optional(pool)
-            .await?;
+    let row: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT external_artist_images, artist_photo_revision FROM app_preferences WHERE id = 1",
+    )
+    .fetch_optional(pool)
+    .await?;
     Ok(AppPreferences {
-        external_artist_images: row.map(|(value,)| value != 0).unwrap_or(true),
+        external_artist_images: row.map(|(value, _)| value != 0).unwrap_or(true),
+        artist_photo_revision: row.map(|(_, revision)| revision).unwrap_or(0),
     })
+}
+
+pub async fn bump_artist_photo_revision(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO app_preferences (id, external_artist_images, artist_photo_revision, updated_at)
+         VALUES (1, 1, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT(id) DO UPDATE SET
+           artist_photo_revision = artist_photo_revision + 1,
+           updated_at = excluded.updated_at",
+    )
+    .execute(pool)
+    .await?;
+    let (revision,): (i64,) =
+        sqlx::query_as("SELECT artist_photo_revision FROM app_preferences WHERE id = 1")
+            .fetch_one(pool)
+            .await?;
+    Ok(revision)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistPhotoOverride {
+    pub artist_id: String,
+    pub image_url: String,
+    pub source: String,
+    pub updated_at: String,
+}
+
+pub async fn load_artist_photo_override(
+    pool: &SqlitePool,
+    artist_id: &str,
+) -> Result<Option<ArtistPhotoOverride>, sqlx::Error> {
+    let row: Option<(String, String, String, String)> = sqlx::query_as(
+        "SELECT artist_id, image_url, source, updated_at
+         FROM artist_photo_overrides WHERE artist_id = ?",
+    )
+    .bind(artist_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(artist_id, image_url, source, updated_at)| ArtistPhotoOverride {
+            artist_id,
+            image_url,
+            source,
+            updated_at,
+        },
+    ))
+}
+
+pub async fn save_artist_photo_override(
+    pool: &SqlitePool,
+    artist_id: &str,
+    image_url: &str,
+    source: &str,
+) -> Result<ArtistPhotoOverride, sqlx::Error> {
+    let updated_at: (String,) = sqlx::query_as(
+        "INSERT INTO artist_photo_overrides (artist_id, image_url, source, updated_at)
+         VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT(artist_id) DO UPDATE SET
+           image_url = excluded.image_url,
+           source = excluded.source,
+           updated_at = excluded.updated_at
+         RETURNING updated_at",
+    )
+    .bind(artist_id)
+    .bind(image_url)
+    .bind(source)
+    .fetch_one(pool)
+    .await?;
+    Ok(ArtistPhotoOverride {
+        artist_id: artist_id.to_string(),
+        image_url: image_url.to_string(),
+        source: source.to_string(),
+        updated_at: updated_at.0,
+    })
+}
+
+pub async fn delete_artist_photo_override(
+    pool: &SqlitePool,
+    artist_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM artist_photo_overrides WHERE artist_id = ?")
+        .bind(artist_id)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn save_preferences(

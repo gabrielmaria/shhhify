@@ -44,7 +44,7 @@ const MOBILE_NAV: NavItem[] = [
 export function Brand({ compact = false }: { compact?: boolean }) {
   return (
     <Link class={`brand${compact ? ' brand--compact' : ''}`} href="/" aria-label="Shhhhify home">
-      <img class="brand__logo" src="/logo.png" alt="" aria-hidden="true" draggable={false} />
+      <img class="brand__logo" src="/logo-white.png" alt="" aria-hidden="true" draggable={false} />
     </Link>
   );
 }

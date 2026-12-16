@@ -8,10 +8,10 @@ use url::Url;
 use uuid::Uuid;
 
 use super::models::{
-    AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, LibraryOverview, PlaylistDetail,
-    PlaylistSummary, SearchResults, ServerInfo, Track, parse_album, parse_albums, parse_artist,
-    parse_artists, parse_playlist, parse_playlist_list, parse_server_info, parse_tracks,
-    value_list,
+    AlbumDetail, AlbumSummary, ArtistDetail, ArtistInfo, ArtistSummary, LibraryOverview,
+    PlaylistDetail, PlaylistSummary, SearchResults, ServerInfo, Track, parse_album, parse_albums,
+    parse_artist, parse_artist_info, parse_artists, parse_playlist, parse_playlist_list,
+    parse_server_info, parse_tracks, value_list,
 };
 
 const API_VERSION: &str = "1.16.1";
@@ -260,7 +260,37 @@ impl NavidromeClient {
         if artist.album_count.is_none() {
             artist.album_count = Some(albums.len() as u32);
         }
-        Ok(ArtistDetail { artist, albums })
+        Ok(ArtistDetail {
+            artist,
+            albums,
+            top_tracks: Vec::new(),
+            biography: None,
+            similar_artists: Vec::new(),
+        })
+    }
+
+    /// Navidrome's most-played songs for an artist. Older servers may not
+    /// implement this endpoint; callers treat errors as "no popular tracks".
+    pub async fn get_top_songs(&self, artist: &str, count: u32) -> Result<Vec<Track>, NavError> {
+        let root = self
+            .call(
+                "getTopSongs",
+                &[("artist", artist.to_string()), ("count", count.to_string())],
+            )
+            .await?;
+        Ok(root.get("topSongs").map(parse_tracks).unwrap_or_default())
+    }
+
+    /// Biography and similar artists from Navidrome's metadata agents. The
+    /// payload is optional: Navidrome may return an empty artistInfo2 node.
+    pub async fn get_artist_info(&self, id: &str, count: u32) -> Result<ArtistInfo, NavError> {
+        let root = self
+            .call(
+                "getArtistInfo2",
+                &[("id", id.to_string()), ("count", count.to_string())],
+            )
+            .await?;
+        Ok(parse_artist_info(&root).unwrap_or_default())
     }
 
     pub async fn get_album(&self, id: &str) -> Result<AlbumDetail, NavError> {
@@ -268,7 +298,11 @@ impl NavidromeClient {
         let raw = root.get("album").ok_or(NavError::Protocol)?;
         let album = parse_album(raw).ok_or(NavError::Protocol)?;
         let tracks = parse_tracks(raw);
-        Ok(AlbumDetail { album, tracks })
+        Ok(AlbumDetail {
+            album,
+            tracks,
+            completeness: None,
+        })
     }
 
     pub async fn get_album_list(
