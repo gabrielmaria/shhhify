@@ -24,7 +24,7 @@ Nothing is imported into a second library. Navidrome remains the source of truth
 
 ## Preview
 
-The screenshots below are from the development build running against the offline mock Navidrome server with stand-in cover art.
+The screenshots below are from the development build running against the offline mock Navidrome server, populated with a small sample catalogue of real albums and artwork from the public iTunes catalogue.
 
 ![Shhhhify home screen](docs/screenshots/home.webp)
 
